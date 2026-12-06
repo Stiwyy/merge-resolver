@@ -1,5 +1,6 @@
 //! Drawing: three aligned panes, status line, command line, popups.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,11 +12,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, LEADER_MENU, Mode};
-use crate::doc::{Chunk, Kind, LEFT, RIGHT, Side, State};
+use crate::app::{App, DIFF_MENU, DiffKind, LEADER_MENU, Mode};
+use crate::doc::{Chunk, Kind, LEFT, OUT, RIGHT, Side, State};
 use crate::layout::RowRef;
 use crate::syntax::Token;
-use crate::text::{char_len, char_width, display_col};
+use crate::text::{char_len, char_width, display_col, emphasis};
 
 static TRUECOLOR: AtomicBool = AtomicBool::new(true);
 
@@ -70,6 +71,21 @@ const HANDLED: Palette = Palette {
     sign: C(120, 120, 132, 244),
 };
 
+/// Lines only the new file of a diff has.
+const ADDED: Palette = Palette {
+    bg: [C(30, 58, 40, 22), C(42, 82, 56, 28)],
+    emph: [C(48, 92, 62, 29), C(64, 124, 84, 35)],
+    sign: C(110, 200, 130, 114),
+};
+/// Lines only the old file of a diff has.
+const DELETED: Palette = Palette {
+    bg: [C(50, 50, 56, 236), C(66, 66, 74, 238)],
+    emph: [C(76, 76, 86, 239), C(96, 96, 108, 241)],
+    sign: C(150, 150, 162, 247),
+};
+/// Lines that differ between the old and the new file.
+const CHANGED: Palette = INCOMING;
+
 const DIM: C = C(105, 105, 118, 243);
 const FAINT: C = C(72, 72, 82, 239);
 const BRIGHT: C = C(228, 228, 232, 254);
@@ -102,6 +118,33 @@ const HELP: &[&str] = &[
     "Saving",
     "  :w  write    :wq  ZZ  write and quit    :q  ZQ  quit",
     "  :wq!  write and quit with open conflicts    :cq  abort",
+    "",
+    "<space> opens the menu with the remaining commands",
+];
+
+const DIFF_HELP: &[&str] = &[
+    "Differences (any pane, on the highlighted difference)",
+    "  n  N        next / previous difference",
+    "  ]c  [c      next / previous difference, also those already taken",
+    "  L           replace it in the new file with the old version",
+    "  u  ^r       undo / redo",
+    "  green: added   blue: changed   gray: deleted",
+    "",
+    "Panes",
+    "  ^h  ^l      old / new file (also ^w h, ^w l, ^w w)",
+    "",
+    "Editing the new file (right pane) works like vim",
+    "  i a I A o O   d c y > < with motions and text objects",
+    "  x s r ~ J p P .   v V   dd cc yy   counts",
+    "",
+    "Moving",
+    "  h j k l  w b e  0 ^ $  gg G  f t ; ,  % { }  H M",
+    "  ^d ^u ^f ^b ^e ^y  zz zt zb   /text ?text gn gN * #",
+    "",
+    "Saving and quitting",
+    "  :w  write    :wq  ZZ  write and quit",
+    "  q  :q  quit    :q!  ZQ  quit without writing",
+    "  :cq  quit and stop git difftool from showing more files",
     "",
     "<space> opens the menu with the remaining commands",
 ];
@@ -156,6 +199,27 @@ fn palette(c: &Chunk, pane: usize, active: bool) -> Option<&'static Palette> {
         }),
     };
     pal.or(active.then_some(&HANDLED))
+}
+
+/// The colors of a difference between two files: the same in both panes.
+fn diff_palette(app: &App, idx: usize, active: bool) -> Option<&'static Palette> {
+    let pal = match app.diff_kind(idx) {
+        _ if app.doc.chunks[idx].resolved() => None,
+        DiffKind::Added => Some(&ADDED),
+        DiffKind::Deleted => Some(&DELETED),
+        DiffKind::Changed => Some(&CHANGED),
+    };
+    pal.or(active.then_some(&HANDLED))
+}
+
+/// The gutter mark on a difference's first row: the old side offers its
+/// lines to the new one, as IntelliJ's arrows do.
+fn diff_sign(app: &App, c: &Chunk, pane: usize) -> char {
+    match (pane, c.ls) {
+        (LEFT, State::Pending) if app.editable => '»',
+        (LEFT, State::Accepted) => '✓',
+        _ => ' ',
+    }
 }
 
 /// The gutter mark on a chunk's first row.
@@ -235,7 +299,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .max(app.doc.right.len());
     let num_w = (longest.max(1).ilog10() as u16 + 1).max(3);
     let gutter = num_w + 3;
-    let pane_w = area.width.saturating_sub(2) / 3;
+    let shown: Vec<usize> = (0..3).filter(|&p| app.shown()[p]).collect();
+    let n = shown.len() as u16;
+    let pane_w = area.width.saturating_sub(n - 1) / n;
     if area.height < 4 || pane_w <= gutter {
         if area.height > 0 {
             f.buffer_mut().set_stringn(
@@ -248,15 +314,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         return;
     }
-    let xs = [0, pane_w + 1, 2 * pane_w + 2];
-    let widths = [pane_w, pane_w, area.width - xs[2]];
+    // Position and width per pane; the last one shown takes what is left.
+    let mut xs = [0; 3];
+    let mut widths = [0; 3];
+    for (k, &p) in shown.iter().enumerate() {
+        xs[p] = k as u16 * (pane_w + 1);
+        widths[p] = if k + 1 == shown.len() {
+            area.width - xs[p]
+        } else {
+            pane_w
+        };
+    }
     let view_h = area.height - 3;
     app.set_view(view_h as usize, (pane_w - gutter) as usize);
 
     let layout = app.layout();
     let mut seen = [0; 3];
     for row in app.top..app.top + view_h as usize {
-        for (p, seen) in seen.iter_mut().enumerate() {
+        for &p in &shown {
+            let seen = &mut seen[p];
             if let RowRef::Line(n) = layout.row_ref(p, row) {
                 *seen = n + 1;
             }
@@ -265,10 +341,29 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     highlight(app, seen);
     let active = app.active_chunk();
     let selection = app.selection();
+    // In a diff the new file's changed words are marked too, against the
+    // old file, for the differences on screen.
+    let mut out_emph: HashMap<usize, Vec<Vec<Range<usize>>>> = HashMap::new();
+    if app.diff {
+        for row in app.top..app.top + view_h as usize {
+            let Some(i) = layout.seg_at(row).and_then(|s| s.chunk) else {
+                continue;
+            };
+            out_emph.entry(i).or_insert_with(|| {
+                let c = &app.doc.chunks[i];
+                let (old, new) = (&app.doc.left[c.left.clone()], &app.doc.lines[c.out.clone()]);
+                if old.is_empty() || new.is_empty() {
+                    Vec::new()
+                } else {
+                    emphasis(old, new)
+                }
+            });
+        }
+    }
     let buf = f.buffer_mut();
 
     // Header and pane separators.
-    for p in 0..3 {
+    for &p in &shown {
         let focused = p == app.pane;
         let mut style = if focused {
             Style::new()
@@ -279,6 +374,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         };
         // A side's heading has the background of its changes, as a legend.
         let pal = match p {
+            _ if app.diff => None,
             LEFT => Some(&LOCAL),
             RIGHT => Some(&INCOMING),
             _ => None,
@@ -300,7 +396,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         );
     }
     for y in 0..=view_h {
-        for x in [xs[1] - 1, xs[2] - 1] {
+        for x in shown[1..].iter().map(|&p| xs[p] - 1) {
             buf.set_string(x, y, "│", Style::new().fg(FAINT.into()));
         }
     }
@@ -313,9 +409,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         };
         let chunk = seg.chunk.map(|i| &app.doc.chunks[i]);
         let is_active = seg.chunk.is_some() && seg.chunk == active;
-        for p in 0..3 {
+        for &p in &shown {
             let (x, w) = (xs[p], widths[p]);
-            let pal = chunk.and_then(|c| palette(c, p, is_active));
+            let pal = match seg.chunk {
+                Some(i) if app.diff => diff_palette(app, i, is_active),
+                _ => chunk.and_then(|c| palette(c, p, is_active)),
+            };
             if let Some(pal) = pal {
                 buf.set_style(
                     Rect::new(x, y, w, 1),
@@ -326,7 +425,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 // The first row carries the side's state; a bar marks the rest.
                 let bar = if pal.is_some() { '▎' } else { ' ' };
                 let mark = if row == seg.row {
-                    Some(sign(c, p)).filter(|s| *s != ' ').unwrap_or(bar)
+                    let sign = if app.diff {
+                        diff_sign(app, c, p)
+                    } else {
+                        sign(c, p)
+                    };
+                    Some(sign).filter(|s| *s != ' ').unwrap_or(bar)
                 } else {
                     bar
                 };
@@ -345,11 +449,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     let number = Style::new().fg(if on_cursor { BRIGHT } else { DIM }.into());
                     buf.set_string(x + 2, y, format!("{:>1$}", n + 1, num_w as usize), number);
                     let line = &app.doc.pane_lines(p)[n];
-                    let emph = match (pal, p, app.word_hl) {
-                        (Some(pal), LEFT | RIGHT, true) => Some((
-                            app.emph[p / 2][n].as_slice(),
-                            pal.emph[is_active as usize].into(),
-                        )),
+                    let marks = match p {
+                        OUT if app.diff => seg.chunk.and_then(|i| {
+                            let start = app.doc.chunks[i].out.start;
+                            out_emph.get(&i)?.get(n.checked_sub(start)?)
+                        }),
+                        OUT => None,
+                        _ => app.emph[p / 2].get(n),
+                    };
+                    let emph = match (pal, marks, app.word_hl) {
+                        (Some(pal), Some(marks), true) => {
+                            Some((marks.as_slice(), pal.emph[is_active as usize].into()))
+                        }
                         _ => None,
                     };
                     let selected = selection
@@ -465,14 +576,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     match app.mode {
         Mode::Leader => {
-            let lines: Vec<String> = LEADER_MENU
+            let menu = if app.diff { DIFF_MENU } else { LEADER_MENU };
+            let lines: Vec<String> = menu
                 .iter()
                 .map(|(k, text)| format!(" {k}  {text} "))
                 .collect();
             popup(f, " <space> ", &lines, false);
         }
         Mode::Help => {
-            let lines: Vec<String> = HELP.iter().map(|l| format!(" {l} ")).collect();
+            let help = if app.diff { DIFF_HELP } else { HELP };
+            let lines: Vec<String> = help.iter().map(|l| format!(" {l} ")).collect();
             popup(f, " Keys (any key closes) ", &lines, true);
         }
         _ => {
@@ -514,6 +627,11 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect, active: Option<usize>) {
     let on = active.map_or(String::new(), |i| {
         let c = &app.doc.chunks[i];
         let what = match c.kind {
+            _ if app.diff => match app.diff_kind(i) {
+                DiffKind::Added => "added",
+                DiffKind::Deleted => "deleted",
+                DiffKind::Changed => "changed",
+            },
             Kind::Conflict => "conflict",
             Kind::Left => "change from the left",
             Kind::Right => "change from the right",

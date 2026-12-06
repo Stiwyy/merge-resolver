@@ -62,6 +62,25 @@ pub const LEADER_MENU: &[(char, &str)] = &[
     ('?', "Show all key bindings"),
 ];
 
+/// The `<space>` menu when comparing two files.
+pub const DIFF_MENU: &[(char, &str)] = &[
+    ('L', "Take the whole old file"),
+    (
+        'u',
+        "Restore the new version of the change under the cursor",
+    ),
+    ('w', "Toggle word-level highlighting"),
+    ('?', "Show all key bindings"),
+];
+
+/// What a difference between the old and the new file does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiffKind {
+    Added,
+    Deleted,
+    Changed,
+}
+
 pub struct App {
     pub doc: Doc,
     pub pane: usize,
@@ -103,6 +122,11 @@ pub struct App {
     recording: Option<Vec<Key>>,
     replaying: bool,
     free_scroll: bool,
+    /// Comparing two files (`git difftool`): the left pane holds the old
+    /// file and the middle pane, drawn on the right, the new one.
+    pub diff: bool,
+    /// Whether the result may be changed and written.
+    pub editable: bool,
 }
 
 fn head(s: &str, col: usize) -> &str {
@@ -136,6 +160,36 @@ fn plural(n: usize, what: &str) -> String {
 }
 
 impl App {
+    /// Compares `old` with `new`. Changes go to `path`, the new file,
+    /// if it is `editable`; `name` picks the language.
+    pub fn new_diff(
+        old: Vec<String>,
+        new: Vec<String>,
+        name: &str,
+        path: PathBuf,
+        editable: bool,
+    ) -> App {
+        // With the new file as the base, every difference is a change
+        // on the left that `L` can take over.
+        let mut doc = Doc::new(new.clone(), old, new, false);
+        doc.modified = false;
+        let mut app = App::new(doc, PathBuf::from(name));
+        app.path = path;
+        app.diff = true;
+        app.editable = editable;
+        let lock = if editable { "" } else { "  (read-only)" };
+        app.titles = [
+            format!("Old  {name}"),
+            format!("New  {name}{lock}"),
+            String::new(),
+        ];
+        if let Some(first) = app.doc.chunks.iter().position(|c| !c.resolved()) {
+            app.top = 0;
+            app.goto_chunk(first);
+        }
+        app
+    }
+
     pub fn new(doc: Doc, path: PathBuf) -> App {
         let mut emph = [
             vec![Vec::new(); doc.left.len()],
@@ -184,6 +238,8 @@ impl App {
             recording: None,
             replaying: false,
             free_scroll: false,
+            diff: false,
+            editable: true,
         };
         if let Some(first) = app.doc.chunks.iter().position(|c| !c.resolved()) {
             app.goto_chunk(first);
@@ -214,7 +270,24 @@ impl App {
     }
 
     pub(crate) fn layout(&self) -> Layout {
-        Layout::build(&self.doc)
+        Layout::build_for(&self.doc, self.shown())
+    }
+
+    /// Which panes are on screen.
+    pub fn shown(&self) -> [bool; 3] {
+        [true, true, !self.diff]
+    }
+
+    /// What a difference does, seen from the old file to the new one.
+    pub fn diff_kind(&self, idx: usize) -> DiffKind {
+        let c = &self.doc.chunks[idx];
+        if c.left.is_empty() {
+            DiffKind::Added
+        } else if c.out.is_empty() {
+            DiffKind::Deleted
+        } else {
+            DiffKind::Changed
+        }
     }
 
     pub fn is_visual(&self) -> bool {
@@ -236,10 +309,14 @@ impl App {
 
     /// Reports and returns true if the focused pane cannot be edited.
     fn read_only(&mut self) -> bool {
-        if self.pane != OUT {
+        if !self.editable {
+            self.err("The new file is not in the working tree and cannot be changed");
+        } else if self.pane != OUT && self.diff {
+            self.err("The old file is read-only; edit the new one on the right (^l)");
+        } else if self.pane != OUT {
             self.err("This pane is read-only; edit the result in the middle (^h / ^l)");
         }
-        self.pane != OUT
+        self.pane != OUT || !self.editable
     }
 
     /// The buffer needs a line before text can be typed into it.
@@ -301,6 +378,11 @@ impl App {
                 self.mode = Mode::Normal;
             }
             self.keys.clear();
+            return;
+        }
+        // Like a pager, a diff closes with q.
+        if self.diff && key == Key::Char('q') && self.keys.is_empty() && !self.is_visual() {
+            self.run_command("q");
             return;
         }
         self.keys.push(key);
@@ -941,8 +1023,8 @@ impl App {
                 self.free_scroll = true;
             }
             PaneLeft => self.switch_pane(self.pane.saturating_sub(1)),
-            PaneRight => self.switch_pane((self.pane + 1).min(RIGHT)),
-            PaneNext => self.switch_pane((self.pane + 1) % 3),
+            PaneRight => self.switch_pane((self.pane + 1).min(self.last_pane())),
+            PaneNext => self.switch_pane((self.pane + 1) % (self.last_pane() + 1)),
         }
         false
     }
@@ -960,6 +1042,10 @@ impl App {
             }
             None => self.err(format!("Pattern not found: {pat}")),
         }
+    }
+
+    fn last_pane(&self) -> usize {
+        if self.diff { OUT } else { RIGHT }
     }
 
     fn switch_pane(&mut self, target: usize) {
@@ -1005,7 +1091,9 @@ impl App {
             .filter(|&i| !unresolved_only || !chunks[i].resolved())
             .collect();
         let (Some(&first), Some(&last)) = (all.first(), all.last()) else {
-            self.msg(if unresolved_only {
+            self.msg(if self.diff {
+                "No differences left"
+            } else if unresolved_only {
                 "All conflicts are resolved"
             } else {
                 "No changes"
@@ -1028,7 +1116,11 @@ impl App {
                     .find(|&i| here.map_or(start(i) < line, |h| i < h))
             };
             if next.is_none() && here == Some(if fwd { first } else { last }) && all.len() == 1 {
-                self.msg("No other unresolved conflict");
+                self.msg(if self.diff {
+                    "No other difference"
+                } else {
+                    "No other unresolved conflict"
+                });
                 return;
             }
             if next.is_none() {
@@ -1046,6 +1138,9 @@ impl App {
     }
 
     fn resolve(&mut self, side: Side, accept: bool) {
+        if self.diff {
+            return self.take_old(side, accept);
+        }
         let Some(i) = self.active_chunk() else {
             self.err("No conflict under the cursor (n jumps to the next one)");
             return;
@@ -1068,7 +1163,30 @@ impl App {
         }
     }
 
+    /// `L` in a diff: replaces the difference in the new file with the old lines.
+    fn take_old(&mut self, side: Side, accept: bool) {
+        if side != Side::Left || !accept {
+            return self.err("In a diff only L applies: it takes the old version");
+        }
+        if !self.editable {
+            return self.err("The new file is not in the working tree and cannot be changed");
+        }
+        let Some(i) = self.active_chunk() else {
+            return self.err("No difference under the cursor (n jumps to the next one)");
+        };
+        match self.doc.accept(i, Side::Left) {
+            Err(_) => self.err("The old version is already taken (u to undo)"),
+            Ok(()) => {
+                self.stay_on(i);
+                self.msg("Took the old version");
+            }
+        }
+    }
+
     fn ignore_both(&mut self) {
+        if self.diff {
+            return self.err("In a diff only L applies: it takes the old version");
+        }
         let Some(i) = self.active_chunk() else {
             self.err("No conflict under the cursor (n jumps to the next one)");
             return;
@@ -1088,6 +1206,12 @@ impl App {
     }
 
     pub fn progress(&self) -> String {
+        if self.diff {
+            return match self.doc.unresolved().1 {
+                0 => "No differences left".into(),
+                n => plural(n, "difference"),
+            };
+        }
         match self.doc.unresolved() {
             (0, 0) => "All conflicts resolved".into(),
             (c, 0) => format!("{} unresolved", plural(c, "conflict")),
@@ -1107,6 +1231,9 @@ impl App {
 
     fn leader_key(&mut self, key: Key) {
         self.mode = Mode::Normal;
+        if self.diff {
+            return self.diff_leader_key(key);
+        }
         self.doc.begin(self.out_cursor());
         match key {
             Key::Char('a') => {
@@ -1145,6 +1272,41 @@ impl App {
                     self.report_progress();
                 }
                 None => self.err("No change under the cursor"),
+            },
+            Key::Char('w') => {
+                self.word_hl = !self.word_hl;
+                self.msg(if self.word_hl {
+                    "Word highlighting on"
+                } else {
+                    "Word highlighting off"
+                });
+            }
+            Key::Char('?') => self.mode = Mode::Help,
+            Key::Esc | Key::Ctrl('c') => {}
+            _ => self.err("Unknown <space> command"),
+        }
+        self.clamp_cursor();
+        self.doc.commit(self.out_cursor());
+    }
+
+    fn diff_leader_key(&mut self, key: Key) {
+        let edits = matches!(key, Key::Char('L' | 'u'));
+        if edits && !self.editable {
+            return self.err("The new file is not in the working tree and cannot be changed");
+        }
+        self.doc.begin(self.out_cursor());
+        match key {
+            Key::Char('L') => {
+                self.doc.accept_file(Side::Left);
+                self.msg("The new file is now the old one (u to undo)");
+            }
+            Key::Char('u') => match self.active_chunk() {
+                Some(i) => {
+                    self.doc.reset(i);
+                    self.stay_on(i);
+                    self.msg("Restored the new version");
+                }
+                None => self.err("No difference under the cursor"),
             },
             Key::Char('w') => {
                 self.word_hl = !self.word_hl;
@@ -1273,6 +1435,9 @@ impl App {
             "w" | "w!" | "write" => {
                 self.write();
             }
+            "q" | "quit" | "qa" if self.diff && self.doc.modified => {
+                self.err("No write since last change (:q! discards it, :wq writes)")
+            }
             "q" | "q!" | "quit" | "qa" | "qa!" => self.quit = Some(self.exit_code()),
             "wq" | "x" | "wqa" | "xa" => self.write_quit(false),
             "wq!" | "x!" | "wqa!" | "xa!" => self.write_quit(true),
@@ -1295,10 +1460,14 @@ impl App {
 
     /// Success only if the result was written at some point.
     fn exit_code(&self) -> i32 {
-        if self.written { 0 } else { 1 }
+        if self.written || self.diff { 0 } else { 1 }
     }
 
     fn write(&mut self) -> bool {
+        if !self.editable {
+            self.err("The new file is not in the working tree and cannot be written");
+            return false;
+        }
         let mut text = self.doc.lines.join(self.eol);
         if self.final_newline && !self.doc.lines.is_empty() {
             text.push_str(self.eol);
@@ -1308,6 +1477,7 @@ impl App {
                 self.written = true;
                 self.doc.modified = false;
                 let open = match self.doc.unresolved() {
+                    _ if self.diff => String::new(),
                     (0, 0) => String::new(),
                     _ => format!(" ({})", self.progress()),
                 };
@@ -1326,7 +1496,9 @@ impl App {
     }
 
     fn write_quit(&mut self, force: bool) {
-        if !force && self.doc.unresolved() != (0, 0) {
+        if self.diff && !self.doc.modified {
+            self.quit = Some(0);
+        } else if !self.diff && !force && self.doc.unresolved() != (0, 0) {
             self.err(format!(
                 "{} (:wq! writes anyway, n jumps to the next)",
                 self.progress()

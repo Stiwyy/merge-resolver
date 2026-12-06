@@ -39,6 +39,28 @@ Add to `~/.gitconfig`:
 
 Then run `git mergetool` during a conflicted merge, rebase or cherry-pick.
 
+## Diff tool
+
+With `--diff` it compares two files side by side instead, like IntelliJ's diff dialog: the old version on the left, the new one on the right.
+
+```ini
+[diff]
+    tool = merge-resolver
+[difftool "merge-resolver"]
+    cmd = merge-resolver --diff "$LOCAL" "$REMOTE" "$MERGED"
+[difftool]
+    prompt = false
+    trustExitCode = true
+```
+
+Then `git difftool` (or `git difftool HEAD~3`, `git difftool --staged`, …) opens one file after the other.
+
+Added lines are green, changed lines blue and deleted lines gray, with the changed words marked. `n` / `N` jump between differences.
+
+When the new side is your working tree file, the right pane can be edited like the result of a merge: `L` replaces the difference under the cursor with the old version (IntelliJ's `»`), `<space>L` takes the whole old file, and `:w` saves. Comparing two commits shows a read-only copy instead.
+
+`q` or `:q` closes the file and moves on to the next one; `:q!` discards unsaved changes, and `:cq` stops `git difftool` from showing the remaining files.
+
 ## Keys
 
 The conflict under the cursor is highlighted in all three panes and is the target of the conflict keys, whichever pane you are in.

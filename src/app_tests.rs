@@ -764,3 +764,87 @@ fn xx_with_nothing_left_to_ignore_explains_itself() {
     assert!(is_error(&a));
     assert_eq!(a.doc.unresolved(), (1, 0));
 }
+
+// ----- comparing two files --------------------------------------------
+
+/// Old file `a b c d`, new file `a B c d e`: a change and an addition.
+fn diff(editable: bool) -> App {
+    App::new_diff(
+        lines(&["a", "b", "c", "d"]),
+        lines(&["a", "B", "c", "d", "e"]),
+        "file.txt",
+        "file.txt".into(),
+        editable,
+    )
+}
+
+#[test]
+fn a_diff_starts_on_the_first_difference_in_the_new_file() {
+    let a = diff(true);
+    assert_eq!((a.pane, a.cur.line), (OUT, 1));
+    assert_eq!(a.progress(), "2 differences");
+    assert!(!a.doc.modified);
+}
+
+#[test]
+fn l_in_a_diff_puts_the_old_lines_into_the_new_file() {
+    let mut a = diff(true);
+    feed(&mut a, "L");
+    assert_eq!(out(&a), "a b c d e");
+    feed(&mut a, "nL");
+    assert_eq!(out(&a), "a b c d");
+    assert_eq!(a.progress(), "No differences left");
+    feed(&mut a, "u");
+    assert_eq!(out(&a), "a b c d e");
+}
+
+#[test]
+fn only_l_resolves_anything_in_a_diff() {
+    for keys in ["R", "XL", "XX"] {
+        let mut a = diff(true);
+        feed(&mut a, keys);
+        assert!(is_error(&a), "{keys}");
+        assert_eq!(out(&a), "a B c d e");
+    }
+}
+
+#[test]
+fn a_diff_has_no_third_pane_to_move_to() {
+    let mut a = diff(true);
+    feed(&mut a, "<c-l>");
+    assert_eq!(a.pane, OUT);
+    feed(&mut a, "<c-w>w");
+    assert_eq!(a.pane, 0);
+    feed(&mut a, "<c-w>w");
+    assert_eq!(a.pane, OUT);
+}
+
+#[test]
+fn q_closes_an_unchanged_diff_successfully() {
+    let mut a = diff(true);
+    feed(&mut a, "q");
+    assert_eq!(a.quit, Some(0));
+}
+
+#[test]
+fn a_changed_diff_is_only_closed_after_writing_or_with_a_bang() {
+    let mut a = diff(true);
+    feed(&mut a, "x");
+    feed(&mut a, ":q<cr>");
+    assert!(is_error(&a));
+    assert_eq!(a.quit, None);
+    feed(&mut a, ":q!<cr>");
+    assert_eq!(a.quit, Some(0));
+}
+
+#[test]
+fn a_diff_of_a_file_outside_the_working_tree_cannot_be_changed() {
+    let mut a = diff(false);
+    for keys in ["x", "L", "<space>L", ":w<cr>"] {
+        feed(&mut a, keys);
+        assert!(is_error(&a), "{keys}");
+    }
+    assert_eq!(out(&a), "a B c d e");
+    feed(&mut a, ":wq<cr>");
+    assert_eq!(a.quit, Some(0));
+}

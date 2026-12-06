@@ -26,10 +26,14 @@ use input::FileText;
 
 const USAGE: &str = "\
 Usage: merge-resolver [--auto-apply] BASE LOCAL REMOTE MERGED
+       merge-resolver --diff OLD NEW [NAME]
 
 Resolves a three-way merge in the terminal and writes the result to MERGED.
+With --diff, shows OLD and NEW side by side instead; NEW can be edited when
+it is the working tree file NAME (or when NAME is left out).
 
   --auto-apply   apply non-conflicting changes on start
+  --diff         compare two files, for git difftool
 
 Git setup (~/.gitconfig):
 
@@ -37,6 +41,13 @@ Git setup (~/.gitconfig):
       tool = merge-resolver
   [mergetool \"merge-resolver\"]
       cmd = merge-resolver \"$BASE\" \"$LOCAL\" \"$REMOTE\" \"$MERGED\"
+      trustExitCode = true
+  [diff]
+      tool = merge-resolver
+  [difftool \"merge-resolver\"]
+      cmd = merge-resolver --diff \"$LOCAL\" \"$REMOTE\" \"$MERGED\"
+  [difftool]
+      prompt = false
       trustExitCode = true
 
 Press <space>? inside the tool for the key bindings.";
@@ -101,6 +112,39 @@ fn load(paths: &[PathBuf], auto_apply: bool) -> Result<App, String> {
     Ok(app)
 }
 
+/// Whether two paths name the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Opens a comparison. git hands the new file over as a temporary copy
+/// unless it is the working tree file, so only that one may be edited.
+fn load_diff(paths: &[PathBuf]) -> Result<App, String> {
+    let old = read(&paths[0], true)?;
+    let new = read(&paths[1], true)?;
+    let name = paths.get(2).unwrap_or(&paths[1]);
+    let editable = paths.len() == 2 || same_file(&paths[1], name);
+    let crlf = if new.lines.is_empty() {
+        old.crlf
+    } else {
+        new.crlf
+    };
+    let final_newline = new.final_newline.or(old.final_newline).unwrap_or(true);
+    let mut app = App::new_diff(
+        old.lines,
+        new.lines,
+        &name.display().to_string(),
+        paths[1].clone(),
+        editable,
+    );
+    app.eol = if crlf { "\r\n" } else { "\n" };
+    app.final_newline = final_newline;
+    Ok(app)
+}
+
 fn run(app: &mut App) -> io::Result<i32> {
     let mut terminal = ratatui::try_init()?;
     let mut bar_cursor = false;
@@ -149,10 +193,14 @@ enum Cli {
         paths: Vec<PathBuf>,
         auto_apply: bool,
     },
+    Diff {
+        paths: Vec<PathBuf>,
+    },
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Cli {
     let mut auto_apply = false;
+    let mut diff = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut only_paths = false;
     for arg in args {
@@ -162,8 +210,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Cli {
             "-h" | "--help" => return Cli::Help,
             "-V" | "--version" => return Cli::Version,
             "--auto-apply" => auto_apply = true,
+            "--diff" => diff = true,
             _ => paths.push(arg.into()),
         }
+    }
+    if diff {
+        return match paths.len() {
+            2 | 3 if !auto_apply => Cli::Diff { paths },
+            _ => Cli::Usage,
+        };
     }
     if paths.len() != 4 {
         return Cli::Usage;
@@ -172,7 +227,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Cli {
 }
 
 fn main() -> ExitCode {
-    let (paths, auto_apply) = match parse_args(std::env::args().skip(1)) {
+    let (paths, auto_apply, diff) = match parse_args(std::env::args().skip(1)) {
         Cli::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -185,12 +240,18 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
-        Cli::Run { paths, auto_apply } => (paths, auto_apply),
+        Cli::Run { paths, auto_apply } => (paths, auto_apply, false),
+        Cli::Diff { paths } => (paths, false, true),
     };
     let colors = std::env::var("COLORTERM").unwrap_or_default();
     ui::set_truecolor(colors.contains("truecolor") || colors.contains("24bit"));
 
-    let mut app = match load(&paths, auto_apply) {
+    let loaded = if diff {
+        load_diff(&paths)
+    } else {
+        load(&paths, auto_apply)
+    };
+    let mut app = match loaded {
         Ok(app) => app,
         Err(e) => {
             eprintln!("merge-resolver: {e}");
@@ -232,5 +293,16 @@ mod tests {
     #[test]
     fn the_auto_apply_flag_applies_non_conflicting_changes_on_start() {
         assert_eq!(cli(&["--auto-apply", "b", "l", "r", "m"]), run(true));
+    }
+
+    #[test]
+    fn the_diff_flag_takes_two_files_and_an_optional_name() {
+        let diff = |p: &[&str]| Cli::Diff {
+            paths: p.iter().map(PathBuf::from).collect(),
+        };
+        assert_eq!(cli(&["--diff", "a", "b"]), diff(&["a", "b"]));
+        assert_eq!(cli(&["--diff", "a", "b", "n"]), diff(&["a", "b", "n"]));
+        assert_eq!(cli(&["--diff", "a"]), Cli::Usage);
+        assert_eq!(cli(&["--diff", "b", "l", "r", "m"]), Cli::Usage);
     }
 }
