@@ -14,6 +14,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, DIFF_MENU, DiffKind, LEADER_MENU, Mode};
 use crate::doc::{Chunk, Kind, LEFT, OUT, RIGHT, Side, State};
+use crate::files::{DirDiff, Status};
 use crate::layout::RowRef;
 use crate::syntax::Token;
 use crate::text::{char_len, char_width, display_col, emphasis};
@@ -147,6 +148,18 @@ const DIFF_HELP: &[&str] = &[
     "  :cq  quit and stop git difftool from showing more files",
     "",
     "<space> opens the menu with the remaining commands",
+];
+
+const DIR_HELP: &[&str] = &[
+    "",
+    "Files (the tree on the left lists the files that differ)",
+    "  ]f  [f      next / previous file",
+    "  ^h          from the old file into the tree",
+    "  j k  g G    in the tree: show the next / previous / first / last file",
+    "  l  <enter>  in the tree: back to the differences (also ^l, <tab>)",
+    "  :wa  :wqa   write all changed files / and quit",
+    "  :qa!        quit and discard the changes in every file",
+    "  green: added   blue: changed   gray: deleted   [+]: unsaved",
 ];
 
 /// The text color of a piece of code. The colors are light enough to be
@@ -290,6 +303,108 @@ fn draw_text(buf: &mut Buffer, area: Rect, line: &str, hscroll: usize, style: &T
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    draw_panes(f, app, 0, true);
+}
+
+/// Draws a directory comparison: the file tree on the left, the panes of
+/// the file on screen to its right.
+pub fn draw_dir(f: &mut Frame, dd: &mut DirDiff) {
+    let area = f.area();
+    let tree_w = tree_width(dd, area.width);
+    if tree_w == 0 {
+        dd.tree_focus = false;
+        return draw_panes(f, dd.app_mut(), 0, true);
+    }
+    if area.height >= 4 {
+        draw_tree(f.buffer_mut(), dd, tree_w, area.height - 3);
+    }
+    let focused = !dd.tree_focus;
+    draw_panes(f, dd.app_mut(), tree_w + 1, focused);
+}
+
+/// How wide a tree row is: indent, name and the unsaved mark.
+fn tree_label_width(dd: &DirDiff, row: &crate::files::Row) -> usize {
+    let mark = row.file.is_some_and(|i| dd.modified(i)) as usize * 4;
+    1 + row.depth * 2 + char_len(&row.name) + 1 + mark
+}
+
+/// Wide enough for the names, but at most a third of the screen; no tree
+/// at all where the panes would get too narrow.
+fn tree_width(dd: &DirDiff, width: u16) -> u16 {
+    let widest = dd
+        .rows
+        .iter()
+        .map(|r| tree_label_width(dd, r))
+        .max()
+        .unwrap_or(0) as u16;
+    let w = (widest + 1).clamp(16, (width / 3).max(16));
+    if width.saturating_sub(w + 1) < 40 { 0 } else { w }
+}
+
+fn draw_tree(buf: &mut Buffer, dd: &mut DirDiff, w: u16, view_h: u16) {
+    let style = if dd.tree_focus {
+        Style::new()
+            .fg(BRIGHT.into())
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::new().fg(DIM.into())
+    };
+    buf.set_stringn(
+        1,
+        0,
+        format!("Files  {}", dd.entries.len()),
+        w.saturating_sub(2) as usize,
+        style,
+    );
+    let at = dd
+        .rows
+        .iter()
+        .position(|r| r.file == Some(dd.current))
+        .unwrap_or(0);
+    let h = view_h as usize;
+    // Keep the shown file in view, with its directory above it if possible.
+    if at < dd.tree_top + 1 {
+        dd.tree_top = at.saturating_sub(1);
+    }
+    if at >= dd.tree_top + h {
+        dd.tree_top = at + 1 - h;
+    }
+    for (y, row) in dd.rows.iter().enumerate().skip(dd.tree_top).take(h) {
+        let y = 1 + (y - dd.tree_top) as u16;
+        let x = 1 + 2 * row.depth as u16;
+        let room = w.saturating_sub(x) as usize;
+        let Some(i) = row.file else {
+            buf.set_stringn(x, y, format!("{}/", row.name), room, Style::new().fg(DIM.into()));
+            continue;
+        };
+        let mut name = Style::new().fg(
+            match dd.entries[i].status {
+                Status::Added => ADDED.sign,
+                Status::Deleted => DELETED.sign,
+                Status::Modified => CHANGED.sign,
+            }
+            .into(),
+        );
+        if i == dd.current {
+            let bg = if dd.tree_focus { SELECTION } else { BAR_BG };
+            buf.set_style(Rect::new(0, y, w, 1), Style::new().bg(bg.into()));
+            name = name.add_modifier(Modifier::BOLD);
+        }
+        let (end, _) = buf.set_stringn(x, y, &row.name, room, name);
+        if dd.modified(i) && end + 4 <= w {
+            buf.set_string(end, y, " [+]", Style::new().fg(BRIGHT.into()));
+        }
+    }
+    for y in 0..=view_h {
+        buf.set_string(w, y, "│", Style::new().fg(FAINT.into()));
+    }
+}
+
+/// Draws the panes of `app` from column `x0` to the right edge, with the
+/// status and command line across the whole screen. Only if `focused` do
+/// keys go to the panes, so only then is the cursor shown.
+fn draw_panes(f: &mut Frame, app: &mut App, x0: u16, focused: bool) {
+    let has_focus = focused;
     let area = f.area();
     let longest = app
         .doc
@@ -301,7 +416,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let gutter = num_w + 3;
     let shown: Vec<usize> = (0..3).filter(|&p| app.shown()[p]).collect();
     let n = shown.len() as u16;
-    let pane_w = area.width.saturating_sub(n - 1) / n;
+    let pane_w = area.width.saturating_sub(x0).saturating_sub(n - 1) / n;
     if area.height < 4 || pane_w <= gutter {
         if area.height > 0 {
             f.buffer_mut().set_stringn(
@@ -318,7 +433,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut xs = [0; 3];
     let mut widths = [0; 3];
     for (k, &p) in shown.iter().enumerate() {
-        xs[p] = k as u16 * (pane_w + 1);
+        xs[p] = x0 + k as u16 * (pane_w + 1);
         widths[p] = if k + 1 == shown.len() {
             area.width - xs[p]
         } else {
@@ -364,7 +479,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     // Header and pane separators.
     for &p in &shown {
-        let focused = p == app.pane;
+        let focused = has_focus && p == app.pane;
         let mut style = if focused {
             Style::new()
                 .fg(BRIGHT.into())
@@ -585,11 +700,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Mode::Help => {
             let help = if app.diff { DIFF_HELP } else { HELP };
-            let lines: Vec<String> = help.iter().map(|l| format!(" {l} ")).collect();
+            let extra = if app.in_dir { DIR_HELP } else { &[] };
+            let lines: Vec<String> = help
+                .iter()
+                .chain(extra)
+                .map(|l| format!(" {l} "))
+                .collect();
             popup(f, " Keys (any key closes) ", &lines, true);
         }
         _ => {
-            if let Some(pos) = cursor {
+            if let Some(pos) = cursor.filter(|_| has_focus) {
                 f.set_cursor_position(pos);
             }
         }

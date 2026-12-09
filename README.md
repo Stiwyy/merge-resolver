@@ -57,9 +57,19 @@ Then `git difftool` (or `git difftool HEAD~3`, `git difftool --staged`, …) ope
 
 Added lines are green, changed lines blue and deleted lines gray, with the changed words marked. `n` / `N` jump between differences.
 
-When the new side is your working tree file, the right pane can be edited like the result of a merge: `L` replaces the difference under the cursor with the old version (IntelliJ's `»`), `<space>L` takes the whole old file, and `:w` saves. Comparing two commits shows a read-only copy instead.
+When the new side is your working tree file, the right pane can be edited like the result of a merge: `L` replaces the difference under the cursor with the old version `<space>L` takes the whole old file, and `:w` saves. Comparing two commits shows a read-only copy instead.
 
 `q` or `:q` closes the file and moves on to the next one; `:q!` discards unsaved changes, and `:cq` stops `git difftool` from showing the remaining files.
+
+### All changed files at once
+
+`git difftool -d` (`--dir-diff`) opens every changed file in one window instead of one after the other. A tree on the left lists only the files that differ: added ones green, changed ones blue, deleted ones gray, and `[+]` marks unsaved changes.
+
+The keys for the tree are listed under [Diff tool keys](#diff-tool-keys).
+
+Each file keeps its changes and undo history while you look at others. `q` refuses to quit while any file has unsaved changes. Files of the working tree can be edited as above; git links them into its temporary directory, so `:w` writes the real file.
+
+To make it the default, add an alias such as `dt = difftool -d` to the `[alias]` section of `~/.gitconfig`.
 
 ## Keys
 
@@ -67,18 +77,66 @@ The conflict under the cursor is highlighted in all three panes and is the targe
 
 Local changes are purple and incoming changes blue. The result pane tints the lines a change would replace: red while both sides can still land there, otherwise in the colour of the one side that can.
 
+`^x` means Ctrl+x. `<space>?` (or `:help`) shows the keys inside the tool.
+
+### Conflicts
+
 | Key | Action |
 |---|---|
 | `n` / `N` | Next / previous unresolved conflict |
 | `]c` / `[c` | Next / previous change, resolved or not |
 | `L` / `R` | Accept left / right; `LR` or `RL` takes both in that order |
 | `XL` / `XR` | Ignore left / right |
-| `XX` | Ignore both and keep the result as it is |
+| `XX` | Ignore both and keep the result as it is (also marks a conflict you fixed by hand as resolved) |
 | `u` / `^r` | Undo / redo |
-| `^h` / `^l` | Pane to the left / right (also `^w h`, `^w l`, `^w w`) |
-| `<space>` | Menu with the remaining commands; `<space>?` lists all keys |
 
-Everything else is vim. Motions, counts, visual mode and yanking work in every pane; editing works in the result pane only. Search is literal with smartcase, and repeats with `gn` / `gN` because `n` / `N` jump between conflicts.
+### The `<space>` menu
+
+| Key | Action |
+|---|---|
+| `<space>a` | Apply all non-conflicting changes |
+| `<space>l` / `<space>r` | Apply the non-conflicting changes from the left / right only |
+| `<space>m` | Resolve simple conflicts automatically |
+| `<space>L` / `<space>R` | Take the whole left / right file as the result |
+| `<space>u` | Reset the change under the cursor to the base |
+| `<space>w` | Toggle word-level highlighting |
+| `<space>?` | Show all keys |
+
+### Panes
+
+| Key | Action |
+|---|---|
+| `^h` / `^l` | Pane to the left / right |
+| `^w h` / `^w l` | Pane to the left / right |
+| `^w w` | Next pane, wrapping around |
+
+### Diff tool keys
+
+The same keys work when comparing two files with `--diff`, except for these:
+
+| Key | Action |
+|---|---|
+| `n` / `N` | Next / previous difference |
+| `]c` / `[c` | Next / previous difference, including those already taken |
+| `L` | Replace the difference under the cursor with the old version |
+| `<space>L` | Take the whole old file |
+| `<space>u` | Restore the new version of the difference under the cursor |
+| `<space>w` / `<space>?` | Word-level highlighting / all keys |
+| `^h` / `^l` | Old / new file |
+| `q` | Quit, like `:q` |
+| `R`, `X…`, `<space>a` `l` `r` `m` `R` | Not available: a diff has only one side to take from |
+
+With `git difftool -d`, the file tree adds:
+
+| Key | Action |
+|---|---|
+| `]f` / `[f` | Next / previous file |
+| `^h`, `^w h` | From the old file into the tree |
+| `j` / `k`, `^n` / `^p`, arrow keys | In the tree: show the next / previous file |
+| `g` / `G`, `Home` / `End` | In the tree: show the first / last file |
+| `l`, `Enter`, `^l`, `Tab`, `Esc` | Back from the tree to the differences |
+| `:` | Leave the tree and type a command |
+| `q` | Quit, refused while any file has unsaved changes |
 
 ## Syntax highlighting
 
@@ -97,6 +155,10 @@ To add a language, put its `.sublime-syntax` file into `syntaxes/` and rebuild.
 | `:wq!` | Write and quit regardless |
 | `:q`, `ZQ` | Quit, keeping whatever was last written |
 | `:cq` | Quit and report failure to git |
+| `:wa` | Diff tool with a file tree: write every changed file |
+| `:wqa`, `:xa` | Diff tool with a file tree: write every changed file and quit |
+| `:qa!`, `:q!` | Diff tool: quit, discarding unsaved changes |
+| `:help` | Show all keys |
 
 The exit code is 0 only if the result was written at least once, so git treats a quit without writing as an unresolved file.
 

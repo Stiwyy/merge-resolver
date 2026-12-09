@@ -2,6 +2,7 @@
 
 mod app;
 mod doc;
+mod files;
 mod input;
 mod keys;
 mod layout;
@@ -22,7 +23,8 @@ use ratatui::crossterm::execute;
 
 use app::{App, Mode};
 use doc::Doc;
-use input::FileText;
+use files::DirDiff;
+use input::read;
 
 const USAGE: &str = "\
 Usage: merge-resolver [--auto-apply] BASE LOCAL REMOTE MERGED
@@ -30,7 +32,8 @@ Usage: merge-resolver [--auto-apply] BASE LOCAL REMOTE MERGED
 
 Resolves a three-way merge in the terminal and writes the result to MERGED.
 With --diff, shows OLD and NEW side by side instead; NEW can be edited when
-it is the working tree file NAME (or when NAME is left out).
+it is the working tree file NAME (or when NAME is left out). If OLD and NEW
+are directories (git difftool -d), a tree lists the files that differ.
 
   --auto-apply   apply non-conflicting changes on start
   --diff         compare two files, for git difftool
@@ -51,18 +54,6 @@ Git setup (~/.gitconfig):
       trustExitCode = true
 
 Press <space>? inside the tool for the key bindings.";
-
-/// Reads an input file. A missing BASE (both sides added the file) is empty.
-fn read(path: &Path, may_be_missing: bool) -> Result<FileText, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if may_be_missing && e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let text =
-        String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
-    Ok(input::parse(&text))
-}
 
 /// The git operation in progress, to label the incoming side.
 fn git_operation() -> Option<String> {
@@ -123,52 +114,72 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Opens a comparison. git hands the new file over as a temporary copy
 /// unless it is the working tree file, so only that one may be edited.
 fn load_diff(paths: &[PathBuf]) -> Result<App, String> {
-    let old = read(&paths[0], true)?;
-    let new = read(&paths[1], true)?;
     let name = paths.get(2).unwrap_or(&paths[1]);
     let editable = paths.len() == 2 || same_file(&paths[1], name);
-    let crlf = if new.lines.is_empty() {
-        old.crlf
-    } else {
-        new.crlf
-    };
-    let final_newline = new.final_newline.or(old.final_newline).unwrap_or(true);
-    let mut app = App::new_diff(
-        old.lines,
-        new.lines,
-        &name.display().to_string(),
-        paths[1].clone(),
-        editable,
-    );
-    app.eol = if crlf { "\r\n" } else { "\n" };
-    app.final_newline = final_newline;
-    Ok(app)
+    files::load_diff(&paths[0], &paths[1], &name.display().to_string(), editable)
 }
 
-fn run(app: &mut App) -> io::Result<i32> {
+/// What is on screen: one file, or the files of two directories.
+enum Screen {
+    File(Box<App>),
+    Dir(DirDiff),
+}
+
+impl Screen {
+    fn app(&self) -> &App {
+        match self {
+            Screen::File(app) => app,
+            Screen::Dir(dd) => dd.app(),
+        }
+    }
+
+    fn quit(&self) -> Option<i32> {
+        match self {
+            Screen::File(app) => app.quit,
+            Screen::Dir(dd) => dd.quit,
+        }
+    }
+
+    fn handle_key(&mut self, key: keys::Key) {
+        match self {
+            Screen::File(app) => app.handle_key(key),
+            Screen::Dir(dd) => dd.handle_key(key),
+        }
+    }
+
+    fn draw(&mut self, f: &mut ratatui::Frame) {
+        match self {
+            Screen::File(app) => ui::draw(f, app),
+            Screen::Dir(dd) => ui::draw_dir(f, dd),
+        }
+    }
+}
+
+fn run(screen: &mut Screen) -> io::Result<i32> {
     let mut terminal = ratatui::try_init()?;
     let mut bar_cursor = false;
     let result = loop {
-        if let Err(e) = terminal.draw(|f| ui::draw(f, app)) {
+        if let Err(e) = terminal.draw(|f| screen.draw(f)) {
             break Err(e);
         }
-        if let Some(code) = app.quit {
+        if let Some(code) = screen.quit() {
             break Ok(code);
         }
         // Coloring the rest of the code goes on until a key is pressed.
-        if app.highlighting && !event::poll(Duration::ZERO).unwrap_or(true) {
+        if screen.app().highlighting && !event::poll(Duration::ZERO).unwrap_or(true) {
             continue;
         }
         match event::read() {
             Ok(Event::Key(k)) => {
                 for key in keys::from_event(k) {
-                    app.handle_key(key);
+                    screen.handle_key(key);
                 }
             }
             Ok(_) => {}
             Err(e) => break Err(e),
         }
-        let want_bar = matches!(app.mode, Mode::Insert | Mode::Cmd | Mode::Search(_));
+        let mode = screen.app().mode;
+        let want_bar = matches!(mode, Mode::Insert | Mode::Cmd | Mode::Search(_));
         if want_bar != bar_cursor {
             bar_cursor = want_bar;
             let style = if want_bar {
@@ -246,19 +257,21 @@ fn main() -> ExitCode {
     let colors = std::env::var("COLORTERM").unwrap_or_default();
     ui::set_truecolor(colors.contains("truecolor") || colors.contains("24bit"));
 
-    let loaded = if diff {
-        load_diff(&paths)
+    let loaded = if diff && paths[0].is_dir() && paths[1].is_dir() {
+        DirDiff::open(&paths[0], &paths[1]).map(Screen::Dir)
+    } else if diff {
+        load_diff(&paths).map(|a| Screen::File(Box::new(a)))
     } else {
-        load(&paths, auto_apply)
+        load(&paths, auto_apply).map(|a| Screen::File(Box::new(a)))
     };
-    let mut app = match loaded {
-        Ok(app) => app,
+    let mut screen = match loaded {
+        Ok(screen) => screen,
         Err(e) => {
             eprintln!("merge-resolver: {e}");
             return ExitCode::from(2);
         }
     };
-    match run(&mut app) {
+    match run(&mut screen) {
         Ok(code) => {
             let _ = io::stdout().flush();
             ExitCode::from(code as u8)

@@ -127,6 +127,8 @@ pub struct App {
     pub diff: bool,
     /// Whether the result may be changed and written.
     pub editable: bool,
+    /// One of several files of a directory comparison (`git difftool -d`).
+    pub in_dir: bool,
 }
 
 fn head(s: &str, col: usize) -> &str {
@@ -240,6 +242,7 @@ impl App {
             free_scroll: false,
             diff: false,
             editable: true,
+            in_dir: false,
         };
         if let Some(first) = app.doc.chunks.iter().position(|c| !c.resolved()) {
             app.goto_chunk(first);
@@ -299,11 +302,11 @@ impl App {
         self.doc.chunk_at(self.pane, self.cur.line)
     }
 
-    fn msg(&mut self, text: impl Into<String>) {
+    pub(crate) fn msg(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), false));
     }
 
-    fn err(&mut self, text: impl Into<String>) {
+    pub(crate) fn err(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), true));
     }
 
@@ -1463,7 +1466,7 @@ impl App {
         if self.written || self.diff { 0 } else { 1 }
     }
 
-    fn write(&mut self) -> bool {
+    pub(crate) fn write(&mut self) -> bool {
         if !self.editable {
             self.err("The new file is not in the working tree and cannot be written");
             return false;
