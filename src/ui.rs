@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, DIFF_MENU, DiffKind, LEADER_MENU, Mode};
+use crate::app::{App, DiffKind, Mode};
 use crate::doc::{Chunk, Kind, LEFT, OUT, RIGHT, Side, State};
 use crate::files::{DirDiff, Status};
 use crate::layout::RowRef;
@@ -86,6 +86,12 @@ const DELETED: Palette = Palette {
 };
 /// Lines that differ between the old and the new file.
 const CHANGED: Palette = INCOMING;
+/// A difference whose new version is staged in git's index.
+const STAGED: Palette = Palette {
+    bg: [C(20, 56, 58, 23), C(28, 80, 84, 30)],
+    emph: [C(34, 90, 94, 30), C(46, 120, 126, 37)],
+    sign: C(80, 215, 200, 79),
+};
 
 const DIM: C = C(105, 105, 118, 243);
 const FAINT: C = C(72, 72, 82, 239);
@@ -129,8 +135,10 @@ const DIFF_HELP: &[&str] = &[
     "  ]c  [c      next / previous difference",
     "  L           replace it in the new file with the old version",
     "  V…L         take the old version of the selected lines only",
+    "  <space>c    have the agent change it (or the selected lines)",
     "  u  ^r       undo / redo",
-    "  green: added   blue: changed   gray: deleted",
+    "  green: added   blue: changed   gray: deleted   teal ●: staged",
+    "  <space>s    stage or unstage it   <space>S  the whole file",
     "",
     "Panes",
     "  ^h  ^l      old / new file (also ^w h, ^w l, ^w w)",
@@ -155,13 +163,15 @@ const DIFF_HELP: &[&str] = &[
 const DIR_HELP: &[&str] = &[
     "",
     "Files (the tree on the left lists the files that differ)",
-    "  ]f  [f      next / previous file",
+    "  ]f  [f      next / previous file not viewed yet",
+    "  <space>v    mark the file as viewed, or not (v in the tree)",
     "  ^h          from the old file into the tree",
     "  j k  g G    in the tree: show the next / previous / first / last file",
     "  l  <enter>  in the tree: back to the differences (also ^l, <tab>)",
     "  :wa  :wqa   write all changed files / and quit",
     "  :qa!        quit and discard the changes in every file",
-    "  green: added   blue: changed   gray: deleted   [+]: unsaved",
+    "  green: added   blue: changed   gray: deleted   purple ← old: renamed",
+    "  +12 −3: lines   ● staged   ◐ partly staged   [+] unsaved   ✓ viewed",
 ];
 
 /// The text color of a piece of code. The colors are light enough to be
@@ -220,6 +230,7 @@ fn palette(c: &Chunk, pane: usize, active: bool) -> Option<&'static Palette> {
 fn diff_palette(app: &App, idx: usize, active: bool) -> Option<&'static Palette> {
     let pal = match app.diff_kind(idx) {
         _ if app.doc.chunks[idx].resolved() => None,
+        _ if app.is_staged(idx) => Some(&STAGED),
         DiffKind::Added => Some(&ADDED),
         DiffKind::Deleted => Some(&DELETED),
         DiffKind::Changed => Some(&CHANGED),
@@ -229,8 +240,9 @@ fn diff_palette(app: &App, idx: usize, active: bool) -> Option<&'static Palette>
 
 /// The gutter mark on a difference's first row: the old side offers its
 /// lines to the new one, as IntelliJ's arrows do.
-fn diff_sign(app: &App, c: &Chunk, pane: usize) -> char {
-    match (pane, c.ls) {
+fn diff_sign(app: &App, idx: usize, pane: usize) -> char {
+    match (pane, app.doc.chunks[idx].ls) {
+        (OUT, _) if app.is_staged(idx) => '●',
         (LEFT, State::Pending) if app.editable => '»',
         (LEFT, State::Accepted) => '✓',
         _ => ' ',
@@ -324,10 +336,42 @@ pub fn draw_dir(f: &mut Frame, dd: &mut DirDiff) {
     draw_panes(f, dd.app_mut(), tree_w + 1, focused);
 }
 
-/// How wide a tree row is: indent, name and the unsaved mark.
+/// What a tree row says after a file's name: where a renamed file was,
+/// unsaved changes and the viewed mark.
+fn tree_suffix(dd: &DirDiff, i: usize) -> String {
+    let e = &dd.entries[i];
+    let mut text = String::new();
+    if let Some(from) = &e.from {
+        let same_dir = from.parent() == e.path.parent();
+        let shown = match from.file_name() {
+            Some(name) if same_dir => name.to_string_lossy().into_owned(),
+            _ => from.display().to_string(),
+        };
+        text += &format!(" ← {shown}");
+    }
+    if dd.modified(i) {
+        text += " [+]";
+    }
+    if dd.viewed[i] {
+        text += " ✓";
+    }
+    text
+}
+
+/// The line counts at the right end of a tree row, as `+12 −3`.
+fn tree_stat(dd: &DirDiff, i: usize) -> String {
+    match dd.stat(i) {
+        Some((added, removed)) => format!("+{added} −{removed}"),
+        None => "binary".into(),
+    }
+}
+
+/// How wide a tree row is: indent, name, suffix, staged mark and counts.
 fn tree_label_width(dd: &DirDiff, row: &crate::files::Row) -> usize {
-    let mark = row.file.is_some_and(|i| dd.modified(i)) as usize * 4;
-    1 + row.depth * 2 + char_len(&row.name) + 1 + mark
+    let extra = row.file.map_or(1, |i| {
+        char_len(&tree_suffix(dd, i)) + 4 + char_len(&tree_stat(dd, i))
+    });
+    1 + row.depth * 2 + char_len(&row.name) + extra
 }
 
 /// Wide enough for the names, but at most a third of the screen; no tree
@@ -351,13 +395,12 @@ fn draw_tree(buf: &mut Buffer, dd: &mut DirDiff, w: u16, view_h: u16) {
     } else {
         Style::new().fg(DIM.into())
     };
-    buf.set_stringn(
-        1,
-        0,
-        format!("Files  {}", dd.entries.len()),
-        w.saturating_sub(2) as usize,
-        style,
-    );
+    let viewed = dd.viewed.iter().filter(|&&v| v).count();
+    let title = match viewed {
+        0 => format!("Files  {}", dd.entries.len()),
+        n => format!("Files  {n}/{} viewed", dd.entries.len()),
+    };
+    buf.set_stringn(1, 0, title, w.saturating_sub(2) as usize, style);
     let at = dd
         .rows
         .iter()
@@ -374,28 +417,59 @@ fn draw_tree(buf: &mut Buffer, dd: &mut DirDiff, w: u16, view_h: u16) {
     for (y, row) in dd.rows.iter().enumerate().skip(dd.tree_top).take(h) {
         let y = 1 + (y - dd.tree_top) as u16;
         let x = 1 + 2 * row.depth as u16;
-        let room = w.saturating_sub(x) as usize;
         let Some(i) = row.file else {
+            let room = w.saturating_sub(x) as usize;
             buf.set_stringn(x, y, format!("{}/", row.name), room, Style::new().fg(DIM.into()));
             continue;
         };
-        let mut name = Style::new().fg(
-            match dd.entries[i].status {
-                Status::Added => ADDED.sign,
-                Status::Deleted => DELETED.sign,
-                Status::Modified => CHANGED.sign,
-            }
-            .into(),
-        );
         if i == dd.current {
             let bg = if dd.tree_focus { SELECTION } else { BAR_BG };
             buf.set_style(Rect::new(0, y, w, 1), Style::new().bg(bg.into()));
+        }
+        // From the right: the line counts, then the staged mark.
+        let stat = dd.stat(i);
+        let mut right = w.saturating_sub(1);
+        match stat {
+            Some((added, removed)) => {
+                let del = format!("−{removed}");
+                right = right.saturating_sub(char_len(&del) as u16);
+                buf.set_string(right, y, &del, Style::new().fg(CONFLICT.sign.into()));
+                let add = format!("+{added} ");
+                right = right.saturating_sub(char_len(&add) as u16);
+                buf.set_string(right, y, &add, Style::new().fg(ADDED.sign.into()));
+            }
+            None => {
+                right = right.saturating_sub(6);
+                buf.set_string(right, y, "binary", Style::new().fg(DIM.into()));
+            }
+        }
+        if let Some(all) = dd.staged(i) {
+            right = right.saturating_sub(2);
+            let mark = if all { "● " } else { "◐ " };
+            buf.set_string(right, y, mark, Style::new().fg(STAGED.sign.into()));
+        }
+        let room = right.saturating_sub(x + 1) as usize;
+        let color = match dd.entries[i].status {
+            _ if dd.viewed[i] => FAINT,
+            Status::Added => ADDED.sign,
+            Status::Deleted => DELETED.sign,
+            Status::Modified => CHANGED.sign,
+            Status::Renamed => LOCAL.sign,
+        };
+        let mut name = Style::new().fg(color.into());
+        if i == dd.current {
             name = name.add_modifier(Modifier::BOLD);
         }
         let (end, _) = buf.set_stringn(x, y, &row.name, room, name);
-        if dd.modified(i) && end + 4 <= w {
-            buf.set_string(end, y, " [+]", Style::new().fg(BRIGHT.into()));
-        }
+        let used = end.saturating_sub(x) as usize;
+        let suffix = tree_suffix(dd, i);
+        buf.set_stringn(
+            end,
+            y,
+            &suffix,
+            room.saturating_sub(used),
+            Style::new().fg(DIM.into()),
+        );
     }
     for y in 0..=view_h {
         buf.set_string(w, y, "│", Style::new().fg(FAINT.into()));
@@ -504,13 +578,19 @@ fn draw_panes(f: &mut Frame, app: &mut App, x0: u16, focused: bool) {
                 style = style.fg(BAR_FG.into());
             }
         }
-        buf.set_stringn(
+        let (x, _) = buf.set_stringn(
             xs[p] + 1,
             0,
             &app.titles[p],
             widths[p].saturating_sub(2) as usize,
             style,
         );
+        let staged = app.staged_count();
+        if p == OUT && staged > 0 {
+            let note = format!("  ● {staged} of {} staged", app.doc.chunks.len());
+            let room = (xs[p] + widths[p]).saturating_sub(x + 1) as usize;
+            buf.set_stringn(x, 0, note, room, Style::new().fg(STAGED.sign.into()));
+        }
     }
     for y in 0..=view_h {
         for x in shown[1..].iter().map(|&p| xs[p] - 1) {
@@ -542,10 +622,9 @@ fn draw_panes(f: &mut Frame, app: &mut App, x0: u16, focused: bool) {
                 // The first row carries the side's state; a bar marks the rest.
                 let bar = if pal.is_some() { '▎' } else { ' ' };
                 let mark = if row == seg.row {
-                    let sign = if app.diff {
-                        diff_sign(app, c, p)
-                    } else {
-                        sign(c, p)
+                    let sign = match seg.chunk {
+                        Some(i) if app.diff => diff_sign(app, i, p),
+                        _ => sign(c, p),
                     };
                     Some(sign).filter(|s| *s != ' ').unwrap_or(bar)
                 } else {
@@ -625,6 +704,29 @@ fn draw_panes(f: &mut Frame, app: &mut App, x0: u16, focused: bool) {
         }
     }
 
+    // A staged difference says so on its first row in the new file.
+    if app.diff {
+        const TAG: &str = " staged ";
+        let (x, w) = (xs[OUT], widths[OUT]);
+        for vy in 0..view_h {
+            let row = app.top + vy as usize;
+            let Some(seg) = layout.seg_at(row) else {
+                continue;
+            };
+            if seg.row != row || !seg.chunk.is_some_and(|i| app.is_staged(i)) {
+                continue;
+            }
+            let len = TAG.len() as u16;
+            if w > gutter + len + 4 {
+                let style = Style::new()
+                    .bg(STAGED.sign.into())
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD);
+                buf.set_string(x + w - len, 1 + vy, TAG, style);
+            }
+        }
+    }
+
     draw_status(
         buf,
         app,
@@ -634,21 +736,30 @@ fn draw_panes(f: &mut Frame, app: &mut App, x0: u16, focused: bool) {
     let bottom = area.height - 1;
     let mut cursor = None;
     match app.mode {
-        Mode::Cmd | Mode::Search(_) => {
+        Mode::Cmd | Mode::Search(_) | Mode::Ask => {
             let prefix = match app.mode {
-                Mode::Cmd => ':',
-                Mode::Search(true) => '/',
-                _ => '?',
+                Mode::Cmd => ":".to_string(),
+                Mode::Search(true) => "/".to_string(),
+                Mode::Search(false) => "?".to_string(),
+                _ => app.ask_prompt(),
             };
-            buf.set_stringn(
+            let (x, _) = buf.set_stringn(
                 0,
                 bottom,
-                format!("{prefix}{}", app.input),
+                &prefix,
                 area.width as usize,
+                Style::new().fg(DIM.into()),
+            );
+            buf.set_stringn(
+                x,
+                bottom,
+                &app.input,
+                area.width.saturating_sub(x) as usize,
                 Style::new(),
             );
             cursor = Some((
-                1 + display_col(&app.input, char_len(&app.input)) as u16,
+                (x as usize + display_col(&app.input, char_len(&app.input)))
+                    .min(area.width.saturating_sub(1) as usize) as u16,
                 bottom,
             ));
         }
@@ -693,8 +804,8 @@ fn draw_panes(f: &mut Frame, app: &mut App, x0: u16, focused: bool) {
 
     match app.mode {
         Mode::Leader => {
-            let menu = if app.diff { DIFF_MENU } else { LEADER_MENU };
-            let lines: Vec<String> = menu
+            let lines: Vec<String> = app
+                .menu()
                 .iter()
                 .map(|(k, text)| format!(" {k}  {text} "))
                 .collect();
@@ -725,6 +836,7 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect, active: Option<usize>) {
         Mode::Visual => ("VISUAL", C(200, 140, 240, 177)),
         Mode::VisualLine => ("V-LINE", C(200, 140, 240, 177)),
         Mode::Cmd | Mode::Search(_) => ("COMMAND", C(230, 180, 90, 179)),
+        Mode::Ask => ("ASK", C(230, 140, 100, 173)),
         _ => ("NORMAL", C(100, 150, 240, 69)),
     };
     let badge = Style::new()
@@ -744,6 +856,22 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect, active: Option<usize>) {
         if app.doc.modified { "  [+]" } else { "" }
     );
     let (x, _) = buf.set_stringn(x, area.y, left, (area.right() - x) as usize, Style::new());
+    let x = match &app.job {
+        Some(run) => {
+            const SPINNER: [char; 4] = ['◐', '◓', '◑', '◒'];
+            let frame = run.started.elapsed().as_millis() / 150;
+            let text = format!(
+                "  {} {} at work, {}s (Esc stops it)",
+                SPINNER[frame as usize % SPINNER.len()],
+                run.name(),
+                run.started.elapsed().as_secs()
+            );
+            let style = Style::new().fg(C(230, 140, 100, 173).into());
+            buf.set_stringn(x, area.y, text, area.right().saturating_sub(x) as usize, style)
+                .0
+        }
+        None => x,
+    };
 
     let keys: String = app.keys.iter().map(key_name).collect();
     let on = active.map_or(String::new(), |i| {
@@ -759,7 +887,8 @@ fn draw_status(buf: &mut Buffer, app: &App, area: Rect, active: Option<usize>) {
             Kind::Right => "change from the right",
             Kind::Both => "same change on both sides",
         };
-        format!("{what} {}/{}", i + 1, app.doc.chunks.len())
+        let staged = if app.is_staged(i) { ", staged" } else { "" };
+        format!("{what}{staged} {}/{}", i + 1, app.doc.chunks.len())
     });
     let right = format!("{keys}  {on}  {}:{} ", app.cur.line + 1, app.cur.col + 1);
     let width = char_len(&right) as u16;

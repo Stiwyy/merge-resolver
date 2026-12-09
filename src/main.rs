@@ -1,5 +1,6 @@
 //! merge-resolver: a three-pane terminal merge tool for `git mergetool`.
 
+mod agent;
 mod app;
 mod doc;
 mod files;
@@ -7,6 +8,7 @@ mod input;
 mod keys;
 mod layout;
 mod merge;
+mod stage;
 mod motion;
 mod syntax;
 mod text;
@@ -23,6 +25,7 @@ use ratatui::crossterm::execute;
 
 use app::{App, Mode};
 use doc::Doc;
+use agent::Agent;
 use files::DirDiff;
 use input::read;
 
@@ -114,18 +117,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Opens a comparison. git hands the new file over as a temporary copy
 /// unless it is the working tree file, so only that one may be edited.
-fn load_diff(paths: &[PathBuf], autosave: bool) -> Result<App, String> {
+fn load_diff(paths: &[PathBuf], options: files::Options) -> Result<App, String> {
     let name = paths.get(2).unwrap_or(&paths[1]);
     let editable = paths.len() == 2 || same_file(&paths[1], name);
     let mut app = files::load_diff(&paths[0], &paths[1], &name.display().to_string(), editable)?;
-    app.autosave = autosave;
+    app.autosave = options.autosave;
+    app.agent = options.agent;
     Ok(app)
 }
 
 /// What is on screen: one file, or the files of two directories.
 enum Screen {
     File(Box<App>),
-    Dir(DirDiff),
+    Dir(Box<DirDiff>),
 }
 
 impl Screen {
@@ -140,6 +144,25 @@ impl Screen {
         match self {
             Screen::File(app) => app.quit,
             Screen::Dir(dd) => dd.quit,
+        }
+    }
+
+    /// Whether an agent is at work, so the screen must not wait for keys.
+    fn busy(&self) -> bool {
+        match self {
+            Screen::File(app) => app.job.is_some(),
+            Screen::Dir(dd) => dd.busy(),
+        }
+    }
+
+    fn poll_agents(&mut self) {
+        match self {
+            Screen::File(app) => {
+                app.poll_agent();
+            }
+            Screen::Dir(dd) => {
+                dd.poll_agents();
+            }
         }
     }
 
@@ -172,6 +195,12 @@ fn run(screen: &mut Screen) -> io::Result<i32> {
         if screen.app().highlighting && !event::poll(Duration::ZERO).unwrap_or(true) {
             continue;
         }
+        // While an agent works, the screen shows that it does and takes its
+        // answer as soon as it is there.
+        if screen.busy() && !event::poll(Duration::from_millis(100)).unwrap_or(true) {
+            screen.poll_agents();
+            continue;
+        }
         match event::read() {
             Ok(Event::Key(k)) => {
                 for key in keys::from_event(k) {
@@ -182,7 +211,10 @@ fn run(screen: &mut Screen) -> io::Result<i32> {
             Err(e) => break Err(e),
         }
         let mode = screen.app().mode;
-        let want_bar = matches!(mode, Mode::Insert | Mode::Cmd | Mode::Search(_));
+        let want_bar = matches!(
+            mode,
+            Mode::Insert | Mode::Cmd | Mode::Search(_) | Mode::Ask
+        );
         if want_bar != bar_cursor {
             bar_cursor = want_bar;
             let style = if want_bar {
@@ -263,10 +295,14 @@ fn main() -> ExitCode {
     let colors = std::env::var("COLORTERM").unwrap_or_default();
     ui::set_truecolor(colors.contains("truecolor") || colors.contains("24bit"));
 
+    let options = files::Options {
+        autosave,
+        agent: if diff { Agent::from_git_config() } else { None },
+    };
     let loaded = if diff && paths[0].is_dir() && paths[1].is_dir() {
-        DirDiff::open(&paths[0], &paths[1], autosave).map(Screen::Dir)
+        DirDiff::open(&paths[0], &paths[1], options).map(|d| Screen::Dir(Box::new(d)))
     } else if diff {
-        load_diff(&paths, autosave).map(|a| Screen::File(Box::new(a)))
+        load_diff(&paths, options).map(|a| Screen::File(Box::new(a)))
     } else {
         load(&paths, auto_apply).map(|a| Screen::File(Box::new(a)))
     };

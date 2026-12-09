@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::agent::Agent;
 use crate::app::{App, Key, Mode};
 use crate::doc::LEFT;
 use crate::input;
+use crate::stage;
 
 /// What happened to a file between the old and the new directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,13 +17,106 @@ pub enum Status {
     Added,
     Deleted,
     Modified,
+    /// Moved from another path, perhaps with changes.
+    Renamed,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Entry {
-    /// Relative to both directories.
+    /// Relative to both directories; for a renamed file, the new path.
     pub path: PathBuf,
     pub status: Status,
+    /// Where a renamed file was before.
+    pub from: Option<PathBuf>,
+    /// Lines added and removed; `None` for a file that is not text.
+    pub stat: Option<(usize, usize)>,
+}
+
+impl Entry {
+    #[cfg(test)]
+    pub fn new(path: impl Into<PathBuf>, status: Status) -> Entry {
+        Entry {
+            path: path.into(),
+            status,
+            from: None,
+            stat: None,
+        }
+    }
+}
+
+/// Renames are only looked for among this many deleted times added files.
+const MAX_RENAME_PAIRS: usize = 10_000;
+
+/// How alike two files must be, as a share of their lines, to count as
+/// one file renamed. Git's default as well.
+const RENAME_SIMILARITY: f64 = 0.5;
+
+fn lines_of(bytes: &[u8]) -> Option<Vec<String>> {
+    Some(input::parse(std::str::from_utf8(bytes).ok()?).lines)
+}
+
+/// How alike two files are, from 0 to 1.
+fn similarity(a: &[u8], b: &[u8]) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let (Some(a), Some(b)) = (lines_of(a), lines_of(b)) else {
+        return 0.0;
+    };
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (_, removed) = stage::stat(&a, &b);
+    2.0 * (a.len() - removed) as f64 / (a.len() + b.len()) as f64
+}
+
+/// Joins a deleted and an added file that are alike enough into one
+/// renamed file, most alike first.
+fn find_renames(entries: &mut Vec<Entry>, old: &Path, new: &Path) {
+    let read = |root: &Path, e: &Entry| std::fs::read(root.join(&e.path)).unwrap_or_default();
+    let gone: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].status == Status::Deleted)
+        .collect();
+    let added: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].status == Status::Added)
+        .collect();
+    if gone.is_empty() || added.is_empty() || gone.len() * added.len() > MAX_RENAME_PAIRS {
+        return;
+    }
+    let before: Vec<Vec<u8>> = gone.iter().map(|&i| read(old, &entries[i])).collect();
+    let after: Vec<Vec<u8>> = added.iter().map(|&i| read(new, &entries[i])).collect();
+    let mut pairs = Vec::new();
+    for (g, a_bytes) in before.iter().enumerate() {
+        for (a, b_bytes) in after.iter().enumerate() {
+            let score = similarity(a_bytes, b_bytes);
+            if score >= RENAME_SIMILARITY {
+                pairs.push((score, g, a));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let (mut used_g, mut used_a) = (vec![false; gone.len()], vec![false; added.len()]);
+    let mut dropped = Vec::new();
+    for (_, g, a) in pairs {
+        if used_g[g] || used_a[a] {
+            continue;
+        }
+        used_g[g] = true;
+        used_a[a] = true;
+        let from = entries[gone[g]].path.clone();
+        let e = &mut entries[added[a]];
+        e.status = Status::Renamed;
+        e.from = Some(from);
+        e.stat = match (lines_of(&before[g]), lines_of(&after[a])) {
+            (Some(x), Some(y)) => Some(stage::stat(&x, &y)),
+            _ => None,
+        };
+        dropped.push(gone[g]);
+    }
+    dropped.sort_unstable();
+    for i in dropped.into_iter().rev() {
+        entries.remove(i);
+    }
 }
 
 /// A line of the file tree.
@@ -56,6 +151,10 @@ pub fn load_diff(old: &Path, new: &Path, name: &str, editable: bool) -> Result<A
     );
     app.eol = if crlf { "\r\n" } else { "\n" };
     app.final_newline = final_newline;
+    if editable {
+        app.repo = crate::stage::Repo::find(new);
+        app.refresh_index();
+    }
     Ok(app)
 }
 
@@ -91,18 +190,30 @@ pub fn changed_files(old: &Path, new: &Path) -> Result<Vec<Entry>, String> {
     }
     let mut entries = Vec::new();
     for (path, in_both) in paths {
+        let before = in_both.0.then(|| std::fs::read(old.join(&path)).unwrap_or_default());
+        let after = in_both.1.then(|| std::fs::read(new.join(&path)).unwrap_or_default());
+        let lines = |bytes: &Option<Vec<u8>>| match bytes {
+            Some(b) => lines_of(b),
+            None => Some(Vec::new()),
+        };
         let status = match in_both {
-            (true, true) => {
-                if std::fs::read(old.join(&path)).ok() == std::fs::read(new.join(&path)).ok() {
-                    continue;
-                }
-                Status::Modified
-            }
+            (true, true) if before == after => continue,
+            (true, true) => Status::Modified,
             (false, _) => Status::Added,
             (true, false) => Status::Deleted,
         };
-        entries.push(Entry { path, status });
+        let stat = match (lines(&before), lines(&after)) {
+            (Some(a), Some(b)) => Some(stage::stat(&a, &b)),
+            _ => None,
+        };
+        entries.push(Entry {
+            path,
+            status,
+            from: None,
+            stat,
+        });
     }
+    find_renames(&mut entries, old, new);
     Ok(tree(entries).0)
 }
 
@@ -163,6 +274,14 @@ fn emit(node: Node, depth: usize, entries: &mut Vec<Entry>, rows: &mut Vec<Row>)
     }
 }
 
+/// What every file of a directory comparison is opened with.
+#[derive(Clone, Default)]
+pub struct Options {
+    /// Write a changed file when another one is shown and before quitting.
+    pub autosave: bool,
+    pub agent: Option<Agent>,
+}
+
 /// The files of a directory comparison, each opened once it is first shown
 /// and kept open with its changes and undo history while others are shown.
 pub struct DirDiff {
@@ -179,21 +298,25 @@ pub struct DirDiff {
     pub tree_top: usize,
     /// Exit code once the tool should quit.
     pub quit: Option<i32>,
-    /// Write a changed file when another one is shown and before quitting.
-    autosave: bool,
+    options: Options,
+    /// Per entry: whether it is marked as viewed.
+    pub viewed: Vec<bool>,
+    /// Per entry: what git has staged of it when the tool started, as
+    /// (some staged, some not staged).
+    index_status: Vec<Option<(bool, bool)>>,
 }
 
 impl DirDiff {
-    pub fn open(old: &Path, new: &Path, autosave: bool) -> Result<DirDiff, String> {
+    pub fn open(old: &Path, new: &Path, options: Options) -> Result<DirDiff, String> {
         let entries = changed_files(old, new)?;
         if entries.is_empty() {
             return Err("the directories have no differences".into());
         }
-        Ok(DirDiff::with(old, new, entries, autosave))
+        Ok(DirDiff::with(old, new, entries, options))
     }
 
     /// The comparison of `entries` between two directories.
-    pub fn with(old: &Path, new: &Path, entries: Vec<Entry>, autosave: bool) -> DirDiff {
+    pub fn with(old: &Path, new: &Path, entries: Vec<Entry>, options: Options) -> DirDiff {
         let (entries, rows) = tree(entries);
         let mut dd = DirDiff {
             old: old.to_path_buf(),
@@ -205,8 +328,12 @@ impl DirDiff {
             tree_focus: false,
             tree_top: 0,
             quit: None,
-            autosave,
+            options,
+            viewed: Vec::new(),
+            index_status: Vec::new(),
         };
+        dd.viewed = vec![false; dd.entries.len()];
+        dd.index_status = dd.read_index_status();
         dd.select(0);
         dd
     }
@@ -227,10 +354,99 @@ impl DirDiff {
     /// Opens a file. It can be changed if git linked the working tree file
     /// into its directory, which it does for the new side when that is the
     /// working tree.
+    /// What git has staged of each file, for the files git linked from
+    /// its working tree.
+    fn read_index_status(&self) -> Vec<Option<(bool, bool)>> {
+        let real: Vec<Option<PathBuf>> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let new = self.new.join(&e.path);
+                let linked = std::fs::symlink_metadata(&new).ok()?.file_type().is_symlink();
+                linked.then(|| new.canonicalize().ok()).flatten()
+            })
+            .collect();
+        let Some(first) = real.iter().flatten().next() else {
+            return vec![None; self.entries.len()];
+        };
+        let Some((top, status)) = first.parent().and_then(stage::repo_status) else {
+            return vec![None; self.entries.len()];
+        };
+        real.iter()
+            .map(|p| {
+                let rel = p.as_ref()?.strip_prefix(&top).ok()?.to_str()?;
+                Some(status.get(rel).copied().unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// Lines added and removed in a file, following the changes made to
+    /// it here.
+    pub fn stat(&self, idx: usize) -> Option<(usize, usize)> {
+        match &self.apps[idx] {
+            // A text file that is open: as it is now.
+            Some(app) if self.entries[idx].stat.is_some() => Some(
+                app.doc
+                    .chunks
+                    .iter()
+                    .fold((0, 0), |(a, d), c| (a + c.out.len(), d + c.left.len())),
+            ),
+            _ => self.entries[idx].stat,
+        }
+    }
+
+    /// Whether git has the file's differences staged: all of them
+    /// (`Some(true)`), some (`Some(false)`) or none.
+    pub fn staged(&self, idx: usize) -> Option<bool> {
+        match &self.apps[idx] {
+            Some(app) if app.repo.is_some() => {
+                let (n, all) = (app.staged_count(), app.doc.chunks.len());
+                (n > 0).then_some(n == all)
+            }
+            _ => match self.index_status[idx]? {
+                (true, false) => Some(true),
+                (true, true) => Some(false),
+                _ => None,
+            },
+        }
+    }
+
+    /// Marks the file on screen as viewed, or not.
+    fn toggle_viewed(&mut self) {
+        let i = self.current;
+        self.viewed[i] = !self.viewed[i];
+        let left = self.viewed.iter().filter(|&&v| !v).count();
+        let text = match (self.viewed[i], left) {
+            (true, 0) => "Viewed; that was the last file".to_string(),
+            (true, n) => format!("Viewed; {n} left (]f goes to the next)"),
+            (false, _) => "No longer marked as viewed".to_string(),
+        };
+        self.app_mut().msg(text);
+    }
+
+    /// `]f` / `[f`: the next file not viewed yet, in that direction.
+    fn step_unviewed(&mut self, by: isize) {
+        let mut i = self.current;
+        while let Some(next) = i.checked_add_signed(by).filter(|&n| n < self.entries.len()) {
+            if !self.viewed[next] {
+                return self.select(next);
+            }
+            i = next;
+        }
+        let msg = if self.viewed.iter().all(|&v| v) {
+            "All files are viewed".to_string()
+        } else {
+            let at = if by > 0 { "after" } else { "before" };
+            format!("No file left to view {at} this one")
+        };
+        self.app_mut().msg(msg);
+    }
+
     fn load(&self, idx: usize) -> App {
         let e = &self.entries[idx];
         let name = e.path.display().to_string();
-        let (old, new) = (self.old.join(&e.path), self.new.join(&e.path));
+        let from = e.from.as_ref().unwrap_or(&e.path);
+        let (old, new) = (self.old.join(from), self.new.join(&e.path));
         let linked = std::fs::symlink_metadata(&new).is_ok_and(|m| m.file_type().is_symlink());
         let editable = linked && e.status != Status::Deleted;
         let mut app = load_diff(&old, &new, &name, editable).unwrap_or_else(|err| {
@@ -240,15 +456,33 @@ impl DirDiff {
             app.err(err);
             app
         });
+        if let Some(from) = &e.from {
+            app.titles[0] = format!("Old  {}", from.display());
+        }
         app.in_dir = true;
-        app.autosave = self.autosave;
+        app.autosave = self.options.autosave;
+        app.agent = self.options.agent.clone();
         app
+    }
+
+    /// Whether an agent is at work on any of the files.
+    pub fn busy(&self) -> bool {
+        self.apps.iter().flatten().any(|a| a.job.is_some())
+    }
+
+    /// Takes the answers of the agents that are done; returns whether any came.
+    pub fn poll_agents(&mut self) -> bool {
+        let mut came = false;
+        for app in self.apps.iter_mut().flatten() {
+            came |= app.poll_agent();
+        }
+        came
     }
 
     /// Shows another file. With autosave the one on screen is written
     /// first, and stays on screen if that fails.
     pub fn select(&mut self, idx: usize) {
-        if self.autosave && idx != self.current && self.modified(self.current) {
+        if self.options.autosave && idx != self.current && self.modified(self.current) {
             let app = self.app_mut();
             if !app.write() {
                 return;
@@ -291,11 +525,16 @@ impl DirDiff {
                 app.keys.clear();
                 app.message = None;
                 match file {
-                    Some(by) => self.step(by),
+                    Some(by) => self.step_unviewed(by),
                     None => self.tree_focus = true,
                 }
                 return;
             }
+        }
+        if app.mode == Mode::Leader && key == Key::Char('v') {
+            app.mode = Mode::Normal;
+            app.message = None;
+            return self.toggle_viewed();
         }
         let mut forced = false;
         if app.mode == Mode::Cmd && key == Key::Enter {
@@ -324,11 +563,12 @@ impl DirDiff {
             Key::Char('k') | Key::Up | Key::Ctrl('p') => self.step(-1),
             Key::Char('g') | Key::Home => self.select(0),
             Key::Char('G') | Key::End => self.select(self.entries.len() - 1),
+            Key::Char('v') => self.toggle_viewed(),
             Key::Enter | Key::Char('l') | Key::Right | Key::Ctrl('l') | Key::Tab | Key::Esc => {
                 self.tree_focus = false
             }
             Key::Char('q') => {
-                if self.app().doc.modified && !self.autosave {
+                if self.app().doc.modified && !self.options.autosave {
                     self.app_mut()
                         .err("No write since last change (:q! discards it, :wq writes)");
                 } else {
@@ -346,7 +586,7 @@ impl DirDiff {
     /// Quits unless files other than the one on screen have unsaved
     /// changes and the quit is not `forced`.
     fn request_quit(&mut self, code: i32, forced: bool) {
-        if self.autosave && !forced && code == 0 {
+        if self.options.autosave && !forced && code == 0 {
             return self.write_all(true);
         }
         let unsaved: Vec<String> = (0..self.entries.len())

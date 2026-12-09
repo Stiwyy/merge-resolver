@@ -4,10 +4,7 @@ use super::*;
 use crate::doc::OUT;
 
 fn entry(path: &str, status: Status) -> Entry {
-    Entry {
-        path: path.into(),
-        status,
-    }
+    Entry::new(path, status)
 }
 
 /// A fresh, empty directory for a test.
@@ -73,7 +70,7 @@ fn sample(name: &str) -> (Dirs, DirDiff) {
     put(&d.old, "gone.txt", "g\n");
     put(&d.old, "same.txt", "s\n");
     d.linked("same.txt", "s\n");
-    let dd = DirDiff::open(&d.old, &d.new, false).unwrap();
+    let dd = DirDiff::open(&d.old, &d.new, Options::default()).unwrap();
     (d, dd)
 }
 
@@ -127,7 +124,7 @@ fn directories_without_differences_are_an_error() {
     let d = Dirs::new("none");
     put(&d.old, "a", "same\n");
     d.linked("a", "same\n");
-    assert!(DirDiff::open(&d.old, &d.new, false).is_err());
+    assert!(DirDiff::open(&d.old, &d.new, Options::default()).is_err());
 }
 
 #[test]
@@ -239,11 +236,91 @@ fn the_tree_is_drawn_left_of_the_panes() {
 #[test]
 fn autosave_writes_a_file_when_another_is_shown_and_on_quitting() {
     let (d, _) = sample("autosave");
-    let mut dd = DirDiff::open(&d.old, &d.new, true).unwrap();
+    let mut dd = DirDiff::open(
+        &d.old,
+        &d.new,
+        Options {
+            autosave: true,
+            agent: None,
+        },
+    ).unwrap();
     feed(&mut dd, "L]f");
     assert_eq!(d.work("src/app.rs"), "a\nb\n");
     assert!(!dd.modified(0));
     feed(&mut dd, "Lq");
     assert_eq!(dd.quit, Some(0));
     assert_eq!(d.work("README"), "x\n");
+}
+
+#[test]
+fn a_moved_file_is_one_renamed_entry() {
+    let d = Dirs::new("rename");
+    let body = "one\ntwo\nthree\nfour\n";
+    put(&d.old, "old/name.rs", body);
+    d.linked("new/name.rs", "one\ntwo\nTHREE\nfour\n");
+    put(&d.old, "unrelated.txt", "x\n");
+    d.linked("other.txt", "completely different\n");
+    let dd = DirDiff::open(&d.old, &d.new, Options::default()).unwrap();
+    let renamed = dd
+        .entries
+        .iter()
+        .find(|e| e.status == Status::Renamed)
+        .expect("a rename");
+    assert_eq!(renamed.path, PathBuf::from("new/name.rs"));
+    assert_eq!(renamed.from, Some(PathBuf::from("old/name.rs")));
+    assert_eq!(renamed.stat, Some((1, 1)));
+    // The unrelated pair stays a deletion and an addition.
+    assert_eq!(dd.entries.len(), 3);
+    // It opens with the old file's lines on the left.
+    let mut dd = dd;
+    let i = dd.entries.iter().position(|e| e.status == Status::Renamed).unwrap();
+    dd.select(i);
+    assert_eq!(dd.app().doc.left.len(), 4);
+    assert!(dd.app().titles[0].contains("old/name.rs"));
+    assert_eq!(dd.app().doc.chunks.len(), 1);
+}
+
+#[test]
+fn line_counts_follow_the_changes_made() {
+    let (_d, mut dd) = sample("stat");
+    assert_eq!(dd.stat(0), Some((1, 1)));
+    // gone.txt and new.txt
+    assert_eq!(dd.stat(2), Some((0, 1)));
+    assert_eq!(dd.stat(3), Some((1, 0)));
+    feed(&mut dd, "L");
+    assert_eq!(dd.stat(0), Some((0, 0)));
+}
+
+#[test]
+fn viewed_files_are_marked_and_skipped_by_bracket_f() {
+    let (_d, mut dd) = sample("viewed");
+    feed(&mut dd, "]f<c-h><c-h>");
+    assert!(dd.tree_focus);
+    feed(&mut dd, "v");
+    assert!(dd.viewed[1]);
+    feed(&mut dd, "<cr>[f");
+    assert_eq!(shown(&dd), "src/app.rs");
+    feed(&mut dd, " v]f");
+    assert!(dd.viewed[0]);
+    assert_eq!(shown(&dd), "gone.txt", "README is viewed and skipped");
+    feed(&mut dd, " v v");
+    assert!(!dd.viewed[2]);
+}
+
+#[test]
+fn the_tree_shows_line_counts_renames_and_viewed_files() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let (_d, mut dd) = sample("draw-more");
+    feed(&mut dd, "]f v");
+    let mut t = Terminal::new(TestBackend::new(110, 12)).unwrap();
+    t.draw(|f| crate::ui::draw_dir(f, &mut dd)).unwrap();
+    let buf = t.backend().buffer();
+    let row = |y: u16| -> String { (0..110).map(|x| buf[(x, y)].symbol()).collect() };
+    let tree = |y: u16| row(y).split('│').next().unwrap().to_string();
+    assert!(tree(0).contains("1/4 viewed"), "{:?}", tree(0));
+    assert!(tree(2).contains("app.rs") && tree(2).trim_end().ends_with("+1 −1"), "{:?}", tree(2));
+    assert!(tree(3).contains("README ✓"), "{:?}", tree(3));
+    assert!(tree(5).trim_end().ends_with("+1 −0"), "{:?}", tree(5));
 }

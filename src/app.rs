@@ -3,7 +3,11 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::time::Instant;
 
+use crate::agent::{self, Agent, Job};
+use crate::input::FileText;
+use crate::stage::{self, Repo};
 use crate::doc::{Doc, LEFT, OUT, Pos, RIGHT, Side};
 pub use crate::keys::Key;
 use crate::keys::{Act, Cmd, Motion, Op, Parse, Target, parse};
@@ -25,6 +29,24 @@ pub enum Mode {
     Search(bool),
     Leader,
     Help,
+    /// Typing an instruction for the agent.
+    Ask,
+}
+
+/// The agent at work on some lines of the new file of a diff.
+pub struct AgentRun {
+    job: Job,
+    /// The lines it rewrites.
+    part: Range<usize>,
+    /// The revision of the file it was asked about.
+    rev: u64,
+    pub started: Instant,
+}
+
+impl AgentRun {
+    pub fn name(&self) -> &str {
+        &self.job.name
+    }
 }
 
 /// How an operator treats the text between cursor and motion target.
@@ -63,7 +85,11 @@ pub const LEADER_MENU: &[(char, &str)] = &[
 ];
 
 /// The `<space>` menu when comparing two files.
-pub const DIFF_MENU: &[(char, &str)] = &[
+const DIFF_MENU: &[(char, &str)] = &[
+    ('s', "Stage or unstage the difference under the cursor"),
+    ('S', "Stage or unstage the whole file"),
+    ('v', "Mark the file as viewed, or not"),
+    ('c', "Have the agent change the difference or selection"),
     ('L', "Take the whole old file"),
     ('w', "Toggle word-level highlighting"),
     ('?', "Show all key bindings"),
@@ -129,6 +155,23 @@ pub struct App {
     pub autosave: bool,
     /// The revision of the result the differences of a diff were taken from.
     diffed: u64,
+    /// The file's name as shown, which tells the agent what it is.
+    pub name: String,
+    /// Who rewrites lines on `<space>c`, from `git config merge-resolver.agent`.
+    pub agent: Option<Agent>,
+    /// The agent's work in progress.
+    pub job: Option<AgentRun>,
+    /// The lines selected when `<space>` was pressed in visual mode, as
+    /// (first, last, pane).
+    selected: Option<(usize, usize, usize)>,
+    /// The lines the instruction being typed is about.
+    ask_part: Option<Range<usize>>,
+    /// The git working tree the new file of a diff is in, for staging.
+    pub repo: Option<Repo>,
+    /// The staged version of the file; `None` if git does not track it.
+    index: Option<FileText>,
+    /// Per difference: whether the index has its new version.
+    pub staged: Vec<bool>,
 }
 
 /// The marks of the words that differ from the base, per line of the left
@@ -227,6 +270,7 @@ impl App {
         let mut app = App::new(doc, PathBuf::from(name));
         app.path = path;
         app.diff = true;
+        app.name = name.to_string();
         app.diffed = app.doc.rev;
         app.editable = editable;
         let lock = if editable { "" } else { "  (read-only)" };
@@ -282,7 +326,16 @@ impl App {
             in_dir: false,
             autosave: false,
             diffed: 0,
+            name: String::new(),
+            agent: None,
+            job: None,
+            selected: None,
+            ask_part: None,
+            repo: None,
+            index: None,
+            staged: Vec::new(),
         };
+        app.name = app.path.display().to_string();
         if let Some(first) = app.doc.chunks.iter().position(|c| !c.resolved()) {
             app.goto_chunk(first);
         }
@@ -402,14 +455,32 @@ impl App {
         self.doc.rediff();
         self.emph = emph_of(&self.doc);
         self.diffed = self.doc.rev;
+        self.update_staged();
         self.clamp_cursor();
+    }
+
+    /// The `<space>` menu, with only the commands that apply here.
+    pub fn menu(&self) -> Vec<(char, &'static str)> {
+        if !self.diff {
+            return LEADER_MENU.to_vec();
+        }
+        DIFF_MENU
+            .iter()
+            .copied()
+            .filter(|(k, _)| match k {
+                's' | 'S' => self.repo.is_some(),
+                'v' => self.in_dir,
+                'c' => self.agent.is_some(),
+                _ => true,
+            })
+            .collect()
     }
 
     fn dispatch(&mut self, key: Key) {
         match self.mode {
             Mode::Normal | Mode::Visual | Mode::VisualLine => self.normal_key(key),
             Mode::Insert => self.insert_key(key),
-            Mode::Cmd | Mode::Search(_) => self.input_key(key),
+            Mode::Cmd | Mode::Search(_) | Mode::Ask => self.input_key(key),
             Mode::Leader => self.leader_key(key),
             Mode::Help => self.mode = Mode::Normal,
         }
@@ -427,6 +498,13 @@ impl App {
     }
 
     fn normal_key(&mut self, key: Key) {
+        if matches!(key, Key::Esc | Key::Ctrl('c'))
+            && self.keys.is_empty()
+            && !self.is_visual()
+            && let Some(run) = self.job.take()
+        {
+            return self.msg(format!("Stopped {}", run.name()));
+        }
         if matches!(key, Key::Esc | Key::Ctrl('c')) {
             if self.keys.is_empty() && self.is_visual() {
                 self.mode = Mode::Normal;
@@ -876,6 +954,12 @@ impl App {
                 self.act(act, count);
             }
             InsertBefore | Append | InsertBol | AppendEol | OpenAbove | Replace(_) | Repeat => {}
+            // The menu's agent command works on the selection.
+            Leader if self.diff => {
+                let (s, e) = (self.anchor.min(self.cur), self.anchor.max(self.cur));
+                self.selected = Some((s.line, e.line, self.pane));
+                self.mode = Mode::Leader;
+            }
             AcceptLeft if self.diff => {
                 let (s, e) = (self.anchor.min(self.cur), self.anchor.max(self.cur));
                 self.mode = Mode::Normal;
@@ -1401,6 +1485,13 @@ impl App {
     }
 
     fn diff_leader_key(&mut self, key: Key) {
+        let selected = self.selected.take();
+        match key {
+            Key::Char('c') => return self.start_ask(selected),
+            Key::Char('s') => return self.toggle_stage(),
+            Key::Char('S') => return self.toggle_stage_file(),
+            _ => {}
+        }
         if key == Key::Char('L') && !self.editable {
             return self.err("The new file is not in the working tree and cannot be changed");
         }
@@ -1424,6 +1515,290 @@ impl App {
         }
         self.clamp_cursor();
         self.doc.commit(self.out_cursor());
+    }
+
+    // ----- staging ---------------------------------------------------
+
+    /// Reads the staged version of the file again.
+    pub fn refresh_index(&mut self) {
+        self.index = self.repo.as_ref().and_then(Repo::index);
+        self.update_staged();
+    }
+
+    fn update_staged(&mut self) {
+        self.staged = match &self.index {
+            Some(index) if self.repo.is_some() => {
+                let regions: Vec<_> = self.doc.chunks.iter().map(|c| c.out.clone()).collect();
+                stage::staged(&index.lines, &self.doc.lines, &regions)
+            }
+            _ => vec![false; self.doc.chunks.len()],
+        };
+    }
+
+    pub fn is_staged(&self, idx: usize) -> bool {
+        self.staged.get(idx).copied().unwrap_or(false)
+    }
+
+    /// How many differences are staged.
+    pub fn staged_count(&self) -> usize {
+        self.staged.iter().filter(|&&s| s).count()
+    }
+
+    /// The repository to stage in, once unsaved changes are written: what
+    /// is staged is what the file holds.
+    fn repo_for_staging(&mut self) -> Option<Repo> {
+        let Some(repo) = self.repo.clone() else {
+            self.err(if self.editable {
+                "This file is not in a git working tree; there is nothing to stage"
+            } else {
+                "Only a file of the working tree can be staged"
+            });
+            return None;
+        };
+        if self.doc.modified && !self.write() {
+            return None;
+        }
+        Some(repo)
+    }
+
+    fn index_eol(&self) -> &'static str {
+        match &self.index {
+            Some(index) if index.crlf => "\r\n",
+            Some(_) => "\n",
+            None => self.eol,
+        }
+    }
+
+    /// `<space>s`: stages the difference under the cursor, or unstages it.
+    fn toggle_stage(&mut self) {
+        let Some(i) = self.active_chunk() else {
+            return self.err("No difference under the cursor (n jumps to the next one)");
+        };
+        let Some(repo) = self.repo_for_staging() else {
+            return;
+        };
+        let region = self.doc.chunks[i].out.clone();
+        let work = &self.doc.lines;
+        let index = self.index.as_ref();
+        let base = index.map_or_else(Vec::new, |ix| ix.lines.clone());
+        let staging = !self.is_staged(i);
+        let result = if staging {
+            let lines = stage::take(&base, work, &region, true);
+            let final_newline = match index {
+                Some(ix) if region.end < work.len() => ix.final_newline.unwrap_or(true),
+                _ => self.final_newline,
+            };
+            repo.write_index(&lines, self.index_eol(), final_newline)
+        } else {
+            let head = repo.head();
+            let head_lines = head.as_ref().map_or_else(Vec::new, |h| h.lines.clone());
+            let at = stage::in_index(&base, work, &region);
+            let lines = stage::take(&base, &head_lines, &at, false);
+            if lines.is_empty() && head.is_none() {
+                repo.remove_from_index()
+            } else {
+                let final_newline = match (&head, index) {
+                    (Some(h), _) if at.end >= base.len() => h.final_newline.unwrap_or(true),
+                    (_, Some(ix)) => ix.final_newline.unwrap_or(true),
+                    _ => true,
+                };
+                repo.write_index(&lines, self.index_eol(), final_newline)
+            }
+        };
+        self.refresh_index();
+        match result {
+            Err(e) => self.err(format!("git: {e}")),
+            Ok(()) if staging && self.is_staged(i) => self.msg("Staged the difference"),
+            Ok(()) if staging => self.err("Staged, but git still sees a difference here"),
+            Ok(()) => self.msg("Unstaged the difference"),
+        }
+    }
+
+    /// `<space>S`: stages the whole file, or unstages it if all of it is.
+    fn toggle_stage_file(&mut self) {
+        let Some(repo) = self.repo_for_staging() else {
+            return;
+        };
+        let all = !self.staged.is_empty() && self.staged.iter().all(|&s| s);
+        let result = if all {
+            match repo.head() {
+                Some(head) => {
+                    let eol = if head.crlf { "\r\n" } else { "\n" };
+                    repo.write_index(&head.lines, eol, head.final_newline.unwrap_or(true))
+                }
+                None => repo.remove_from_index(),
+            }
+        } else {
+            repo.write_index(&self.doc.lines, self.eol, self.final_newline)
+        };
+        self.refresh_index();
+        match result {
+            Err(e) => self.err(format!("git: {e}")),
+            Ok(()) if all => self.msg("Unstaged the file"),
+            Ok(()) => self.msg("Staged the whole file"),
+        }
+    }
+
+    // ----- the agent -------------------------------------------------
+
+    /// `<space>c`: asks for an instruction about the selected lines, or
+    /// else the difference under the cursor.
+    fn start_ask(&mut self, selected: Option<(usize, usize, usize)>) {
+        if self.agent.is_none() {
+            return self.err("No agent is set up (git config --global merge-resolver.agent claude)");
+        }
+        if let Some(run) = &self.job {
+            return self.err(format!("{} is still at work (Esc stops it)", run.name()));
+        }
+        if !self.editable {
+            return self.err("The new file is not in the working tree and cannot be changed");
+        }
+        let part = match selected {
+            Some((_, _, pane)) if pane != OUT => {
+                return self.err("Select the lines in the new file (^l)");
+            }
+            Some((first, last, _)) => first..(last + 1).min(self.doc.lines.len()),
+            None => match self.active_chunk() {
+                Some(i) if !self.doc.chunks[i].out.is_empty() => self.doc.chunks[i].out.clone(),
+                Some(_) => {
+                    return self.err("Nothing is left of this in the new file; select lines with V");
+                }
+                None => {
+                    return self.err("No difference under the cursor (n jumps to one, V selects lines)");
+                }
+            },
+        };
+        if part.is_empty() {
+            return self.err("The new file is empty; there is nothing to change");
+        }
+        self.ask_part = Some(part);
+        self.input.clear();
+        self.mode = Mode::Ask;
+    }
+
+    /// What the command line shows before the instruction being typed.
+    pub fn ask_prompt(&self) -> String {
+        let name = self.agent.as_ref().map_or_else(String::new, Agent::name);
+        match &self.ask_part {
+            Some(p) if p.len() == 1 => format!("{name}, line {}> ", p.start + 1),
+            Some(p) => format!("{name}, lines {}-{}> ", p.start + 1, p.end),
+            None => format!("{name}> "),
+        }
+    }
+
+    /// The old version of the lines `part` of the new file: what the
+    /// differences among them looked like before. Empty if none of them
+    /// changed.
+    fn old_version(&self, part: &Range<usize>) -> Vec<String> {
+        let hit: Vec<_> = self
+            .doc
+            .chunks
+            .iter()
+            .filter(|c| {
+                if c.out.is_empty() {
+                    part.contains(&c.out.start)
+                } else {
+                    c.out.start < part.end && part.start < c.out.end
+                }
+            })
+            .collect();
+        let (Some(first), Some(last)) = (hit.first(), hit.last()) else {
+            return Vec::new();
+        };
+        // Lines outside the differences are the same in both files, off by
+        // what the differences above them added or took away.
+        let shift = |line: usize| {
+            let before = self.doc.chunks.iter().filter(|c| c.out.end <= line);
+            before.fold(line as isize, |n, c| {
+                n + c.left.len() as isize - c.out.len() as isize
+            }) as usize
+        };
+        let start = if first.out.start <= part.start {
+            first.left.start
+        } else {
+            shift(part.start)
+        };
+        let end = if last.out.end >= part.end {
+            last.left.end
+        } else {
+            shift(part.end)
+        };
+        self.doc.left[start.min(end)..end.min(self.doc.left.len())].to_vec()
+    }
+
+    fn ask(&mut self, instruction: &str) {
+        let Some(part) = self.ask_part.take() else {
+            return;
+        };
+        let Some(agent) = self.agent.clone() else {
+            return;
+        };
+        if instruction.trim().is_empty() {
+            return;
+        }
+        let old = self.old_version(&part);
+        let prompt = agent::prompt(&self.name, &self.doc.lines, part.clone(), &old, instruction);
+        match agent.start(prompt) {
+            Ok(job) => {
+                self.msg(format!("Asked {} (Esc stops it)", job.name));
+                self.job = Some(AgentRun {
+                    job,
+                    part,
+                    rev: self.doc.rev,
+                    started: Instant::now(),
+                });
+            }
+            Err(e) => self.err(format!("Cannot start {}: {e}", agent.name())),
+        }
+    }
+
+    /// Takes the agent's answer once it is there; returns whether it came.
+    /// The answer replaces the lines it was asked about, unless the file
+    /// changed in the meantime.
+    pub fn poll_agent(&mut self) -> bool {
+        // Not in the middle of typing: the answer waits.
+        if self.doc.in_change() {
+            return false;
+        }
+        let Some(run) = &mut self.job else {
+            return false;
+        };
+        let Some(result) = run.job.poll() else {
+            return false;
+        };
+        let run = self.job.take().expect("the job is there");
+        let name = run.name().to_string();
+        match result {
+            Err(why) => self.err(format!("{name} failed: {why}")),
+            Ok(_) if run.rev != self.doc.rev => {
+                self.err(format!("The file changed while {name} worked; its answer was dropped"))
+            }
+            Ok(text) => {
+                let lines = agent::answer(&text);
+                let n = lines.len();
+                self.doc.begin(self.out_cursor());
+                self.doc.splice(run.part.start, run.part.end, lines);
+                self.pane = OUT;
+                self.cur = Pos {
+                    line: run.part.start,
+                    col: 0,
+                };
+                self.want_col = 0;
+                self.clamp_cursor();
+                self.doc.commit(self.cur);
+                self.rediff();
+                self.follow_cursor();
+                self.msg(match n {
+                    0 => format!("{name} removed the lines (u undoes it)"),
+                    n => format!(
+                        "{name} rewrote lines {}-{} (u undoes it)",
+                        run.part.start + 1,
+                        run.part.start + n
+                    ),
+                });
+            }
+        }
+        true
     }
 
     // ----- insert mode -----------------------------------------------
@@ -1524,6 +1899,7 @@ impl App {
                         self.search(&text, fwd);
                     }
                     Mode::Cmd => self.run_command(text.trim()),
+                    Mode::Ask => self.ask(&text),
                     _ => {}
                 }
             }

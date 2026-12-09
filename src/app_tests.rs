@@ -958,3 +958,87 @@ fn autosave_writes_a_changed_diff_on_q() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\n");
     let _ = std::fs::remove_file(path);
 }
+
+// ----- the agent ------------------------------------------------------
+
+/// A diff whose agent answers with `answer` after reading the prompt.
+fn with_agent(old: &[&str], new: &[&str], answer: &str) -> App {
+    let mut a = diff_of(old, new);
+    let cmd = format!("cat > /dev/null; printf '%s' '{answer}'");
+    a.agent = crate::agent::Agent::new(&cmd, None);
+    a
+}
+
+fn wait_for_agent(a: &mut App) {
+    for _ in 0..500 {
+        if a.poll_agent() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the agent did not answer");
+}
+
+#[test]
+fn the_agent_rewrites_the_difference_under_the_cursor() {
+    let mut a = with_agent(&["a", "b", "c"], &["a", "B1", "B2", "c"], "```\nX\n```");
+    feed(&mut a, "<space>c");
+    assert_eq!(a.mode, Mode::Ask);
+    assert!(a.ask_prompt().ends_with("lines 2-3> "), "{}", a.ask_prompt());
+    feed(&mut a, "make it better<cr>");
+    assert!(a.job.is_some());
+    wait_for_agent(&mut a);
+    assert_eq!(out(&a), "a X c");
+    assert!(a.job.is_none());
+    assert!(a.message.as_ref().unwrap().0.contains("rewrote lines 2-2"));
+    feed(&mut a, "u");
+    assert_eq!(out(&a), "a B1 B2 c");
+}
+
+#[test]
+fn the_agent_rewrites_the_selected_lines() {
+    let mut a = with_agent(&["a", "b", "c"], &["a", "B1", "B2", "c"], "Y");
+    // The diff opens on B1; two lines down is the unchanged c.
+    feed(&mut a, "jjV<space>c");
+    assert_eq!(a.ask_prompt(), "cat, line 4> ");
+    feed(&mut a, "go<cr>");
+    wait_for_agent(&mut a);
+    assert_eq!(out(&a), "a B1 B2 Y");
+}
+
+#[test]
+fn a_selection_in_the_old_pane_is_refused() {
+    let mut a = with_agent(&["a", "b"], &["a", "B"], "Y");
+    feed(&mut a, "<c-h>V<space>c");
+    assert!(is_error(&a));
+    assert_eq!(a.mode, Mode::Normal);
+}
+
+#[test]
+fn an_answer_to_a_file_changed_meanwhile_is_dropped() {
+    let mut a = with_agent(&["a", "b"], &["a", "B"], "X");
+    feed(&mut a, "<space>cgo<cr>x");
+    wait_for_agent(&mut a);
+    assert!(is_error(&a));
+    assert_eq!(out(&a), "a ");
+}
+
+#[test]
+fn esc_stops_the_agent() {
+    let mut a = diff_of(&["a", "b"], &["a", "B"]);
+    a.agent = crate::agent::Agent::new("sleep 5", None);
+    feed(&mut a, "<space>cgo<cr>");
+    assert!(a.job.is_some());
+    feed(&mut a, "<esc>");
+    assert!(a.job.is_none());
+    assert!(!is_error(&a));
+}
+
+#[test]
+fn without_an_agent_space_c_says_how_to_set_one_up() {
+    let mut a = diff(true);
+    feed(&mut a, "<space>c");
+    assert!(is_error(&a));
+    assert!(a.message.as_ref().unwrap().0.contains("merge-resolver.agent"));
+    assert_eq!(a.mode, Mode::Normal);
+}
