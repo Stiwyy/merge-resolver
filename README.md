@@ -57,7 +57,19 @@ Then `git difftool` (or `git difftool HEAD~3`, `git difftool --staged`, …) ope
 
 Added lines are green, changed lines blue and deleted lines gray, with the changed words marked. `n` / `N` jump between differences.
 
-When the new side is your working tree file, the right pane can be edited like the result of a merge: `L` replaces the difference under the cursor with the old version `<space>L` takes the whole old file, and `:w` saves. Comparing two commits shows a read-only copy instead.
+- `L` replaces the difference under the cursor with the old version. Select lines first (`V`, then `j` / `k`) and `L` takes the old version of just those lines.
+- `<space>L` takes the whole old file.
+- Editing keys in the old pane (`i`, `o`, `x`, `dd`, `p`, …) edit the new file on the same row; the old file never changes.
+- `:w` saves; `u` undoes a change, including an `L`.
+
+With `--autosave`, the new file is written when you quit (and, with a file tree, when you switch to another file), so `q` never asks you to save:
+
+```ini
+[difftool "merge-resolver"]
+    cmd = merge-resolver --diff --autosave "$LOCAL" "$REMOTE" "$MERGED"
+```
+
+Comparing two commits shows a read-only copy instead.
 
 `q` or `:q` closes the file and moves on to the next one; `:q!` discards unsaved changes, and `:cq` stops `git difftool` from showing the remaining files.
 
@@ -67,7 +79,7 @@ When the new side is your working tree file, the right pane can be edited like t
 
 The keys for the tree are listed under [Diff tool keys](#diff-tool-keys).
 
-Each file keeps its changes and undo history while you look at others. `q` refuses to quit while any file has unsaved changes. Files of the working tree can be edited as above; git links them into its temporary directory, so `:w` writes the real file.
+Each file keeps its changes and undo history while you look at others. `q` refuses to quit while any file has unsaved changes, unless `--autosave` writes them. Files of the working tree can be edited as above; git links them into its temporary directory, so `:w` writes the real file.
 
 To make it the default, add an alias such as `dt = difftool -d` to the `[alias]` section of `~/.gitconfig`.
 
@@ -116,15 +128,15 @@ The same keys work when comparing two files with `--diff`, except for these:
 
 | Key | Action |
 |---|---|
-| `n` / `N` | Next / previous difference |
-| `]c` / `[c` | Next / previous difference, including those already taken |
+| `n` / `N`, `]c` / `[c` | Next / previous difference |
 | `L` | Replace the difference under the cursor with the old version |
+| `L` in visual mode | Take the old version of the selected lines only, from either pane |
 | `<space>L` | Take the whole old file |
-| `<space>u` | Restore the new version of the difference under the cursor |
 | `<space>w` / `<space>?` | Word-level highlighting / all keys |
 | `^h` / `^l` | Old / new file |
-| `q` | Quit, like `:q` |
-| `R`, `X…`, `<space>a` `l` `r` `m` `R` | Not available: a diff has only one side to take from |
+| editing keys in the old pane | Edit the new file on the same row |
+| `q` | Quit, like `:q`; with `--autosave` it writes first |
+| `R`, `X…`, `<space>a` `l` `r` `m` `R` `u` | Not available: a diff has only one side to take from (`u` undoes a take) |
 
 With `git difftool -d`, the file tree adds:
 

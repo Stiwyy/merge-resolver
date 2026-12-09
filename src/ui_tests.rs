@@ -484,8 +484,11 @@ fn a_difference_offers_its_old_lines_with_an_arrow() {
     let (buf, _) = render(&mut a);
     assert!(pane(&buf, 0, 2).starts_with('»'));
     keys(&mut a, "L");
+    // Taken, the lines are the same on both sides and no difference.
     let (buf, _) = render(&mut a);
-    assert!(pane(&buf, 0, 2).starts_with('✓'));
+    assert!(pane(&buf, 0, 2).starts_with(' '), "{:?}", pane(&buf, 0, 2));
+    assert!(pane(&buf, 1, 2).contains("2 b"));
+    assert_eq!(bg(&buf, 1, 2), Color::Reset);
 }
 
 #[test]

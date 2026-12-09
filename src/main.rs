@@ -28,7 +28,7 @@ use input::read;
 
 const USAGE: &str = "\
 Usage: merge-resolver [--auto-apply] BASE LOCAL REMOTE MERGED
-       merge-resolver --diff OLD NEW [NAME]
+       merge-resolver --diff [--autosave] OLD NEW [NAME]
 
 Resolves a three-way merge in the terminal and writes the result to MERGED.
 With --diff, shows OLD and NEW side by side instead; NEW can be edited when
@@ -37,6 +37,7 @@ are directories (git difftool -d), a tree lists the files that differ.
 
   --auto-apply   apply non-conflicting changes on start
   --diff         compare two files, for git difftool
+  --autosave     with --diff: write changes when switching files and quitting
 
 Git setup (~/.gitconfig):
 
@@ -113,10 +114,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Opens a comparison. git hands the new file over as a temporary copy
 /// unless it is the working tree file, so only that one may be edited.
-fn load_diff(paths: &[PathBuf]) -> Result<App, String> {
+fn load_diff(paths: &[PathBuf], autosave: bool) -> Result<App, String> {
     let name = paths.get(2).unwrap_or(&paths[1]);
     let editable = paths.len() == 2 || same_file(&paths[1], name);
-    files::load_diff(&paths[0], &paths[1], &name.display().to_string(), editable)
+    let mut app = files::load_diff(&paths[0], &paths[1], &name.display().to_string(), editable)?;
+    app.autosave = autosave;
+    Ok(app)
 }
 
 /// What is on screen: one file, or the files of two directories.
@@ -206,12 +209,14 @@ enum Cli {
     },
     Diff {
         paths: Vec<PathBuf>,
+        autosave: bool,
     },
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Cli {
     let mut auto_apply = false;
     let mut diff = false;
+    let mut autosave = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut only_paths = false;
     for arg in args {
@@ -222,23 +227,24 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Cli {
             "-V" | "--version" => return Cli::Version,
             "--auto-apply" => auto_apply = true,
             "--diff" => diff = true,
+            "--autosave" => autosave = true,
             _ => paths.push(arg.into()),
         }
     }
     if diff {
         return match paths.len() {
-            2 | 3 if !auto_apply => Cli::Diff { paths },
+            2 | 3 if !auto_apply => Cli::Diff { paths, autosave },
             _ => Cli::Usage,
         };
     }
-    if paths.len() != 4 {
+    if paths.len() != 4 || autosave {
         return Cli::Usage;
     }
     Cli::Run { paths, auto_apply }
 }
 
 fn main() -> ExitCode {
-    let (paths, auto_apply, diff) = match parse_args(std::env::args().skip(1)) {
+    let (paths, auto_apply, diff, autosave) = match parse_args(std::env::args().skip(1)) {
         Cli::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -251,16 +257,16 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
-        Cli::Run { paths, auto_apply } => (paths, auto_apply, false),
-        Cli::Diff { paths } => (paths, false, true),
+        Cli::Run { paths, auto_apply } => (paths, auto_apply, false, false),
+        Cli::Diff { paths, autosave } => (paths, false, true, autosave),
     };
     let colors = std::env::var("COLORTERM").unwrap_or_default();
     ui::set_truecolor(colors.contains("truecolor") || colors.contains("24bit"));
 
     let loaded = if diff && paths[0].is_dir() && paths[1].is_dir() {
-        DirDiff::open(&paths[0], &paths[1]).map(Screen::Dir)
+        DirDiff::open(&paths[0], &paths[1], autosave).map(Screen::Dir)
     } else if diff {
-        load_diff(&paths).map(|a| Screen::File(Box::new(a)))
+        load_diff(&paths, autosave).map(|a| Screen::File(Box::new(a)))
     } else {
         load(&paths, auto_apply).map(|a| Screen::File(Box::new(a)))
     };
@@ -312,10 +318,23 @@ mod tests {
     fn the_diff_flag_takes_two_files_and_an_optional_name() {
         let diff = |p: &[&str]| Cli::Diff {
             paths: p.iter().map(PathBuf::from).collect(),
+            autosave: false,
         };
         assert_eq!(cli(&["--diff", "a", "b"]), diff(&["a", "b"]));
         assert_eq!(cli(&["--diff", "a", "b", "n"]), diff(&["a", "b", "n"]));
         assert_eq!(cli(&["--diff", "a"]), Cli::Usage);
         assert_eq!(cli(&["--diff", "b", "l", "r", "m"]), Cli::Usage);
+    }
+
+    #[test]
+    fn autosave_is_only_for_diffs() {
+        assert_eq!(
+            cli(&["--diff", "--autosave", "a", "b"]),
+            Cli::Diff {
+                paths: ["a", "b"].map(PathBuf::from).to_vec(),
+                autosave: true,
+            }
+        );
+        assert_eq!(cli(&["--autosave", "b", "l", "r", "m"]), Cli::Usage);
     }
 }

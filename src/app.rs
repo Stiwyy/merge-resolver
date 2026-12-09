@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use crate::doc::{Doc, OUT, Pos, RIGHT, Side};
+use crate::doc::{Doc, LEFT, OUT, Pos, RIGHT, Side};
 pub use crate::keys::Key;
 use crate::keys::{Act, Cmd, Motion, Op, Parse, Target, parse};
 use crate::layout::Layout;
@@ -65,10 +65,6 @@ pub const LEADER_MENU: &[(char, &str)] = &[
 /// The `<space>` menu when comparing two files.
 pub const DIFF_MENU: &[(char, &str)] = &[
     ('L', "Take the whole old file"),
-    (
-        'u',
-        "Restore the new version of the change under the cursor",
-    ),
     ('w', "Toggle word-level highlighting"),
     ('?', "Show all key bindings"),
 ];
@@ -129,6 +125,59 @@ pub struct App {
     pub editable: bool,
     /// One of several files of a directory comparison (`git difftool -d`).
     pub in_dir: bool,
+    /// A diff writes the new file by itself before it is closed.
+    pub autosave: bool,
+    /// The revision of the result the differences of a diff were taken from.
+    diffed: u64,
+}
+
+/// The marks of the words that differ from the base, per line of the left
+/// and of the right file.
+fn emph_of(doc: &Doc) -> [Vec<Vec<Range<usize>>>; 2] {
+    let mut emph = [
+        vec![Vec::new(); doc.left.len()],
+        vec![Vec::new(); doc.right.len()],
+    ];
+    for c in &doc.chunks {
+        let sides = [(0, &doc.left, &c.left), (1, &doc.right, &c.right)];
+        for (i, lines, range) in sides {
+            if c.base.is_empty() || range.is_empty() {
+                continue;
+            }
+            let marks = emphasis(&doc.base[c.base.clone()], &lines[range.clone()]);
+            emph[i].splice(range.clone(), marks);
+        }
+    }
+    emph
+}
+
+/// Whether a normal-mode command changes the text.
+fn edits(cmd: &Cmd) -> bool {
+    use Act::*;
+    match cmd {
+        Cmd::Operate(op, _) => *op != Op::Yank,
+        Cmd::Act(a) => matches!(
+            a,
+            InsertBefore
+                | Append
+                | InsertBol
+                | AppendEol
+                | OpenBelow
+                | OpenAbove
+                | DelChar
+                | Subst
+                | SubstLine
+                | ChangeEol
+                | DeleteEol
+                | Join
+                | PasteAfter
+                | PasteBefore
+                | Repeat
+                | ToggleCase
+                | Replace(_)
+        ),
+        _ => false,
+    }
 }
 
 fn head(s: &str, col: usize) -> &str {
@@ -178,6 +227,7 @@ impl App {
         let mut app = App::new(doc, PathBuf::from(name));
         app.path = path;
         app.diff = true;
+        app.diffed = app.doc.rev;
         app.editable = editable;
         let lock = if editable { "" } else { "  (read-only)" };
         app.titles = [
@@ -193,20 +243,7 @@ impl App {
     }
 
     pub fn new(doc: Doc, path: PathBuf) -> App {
-        let mut emph = [
-            vec![Vec::new(); doc.left.len()],
-            vec![Vec::new(); doc.right.len()],
-        ];
-        for c in &doc.chunks {
-            let sides = [(0, &doc.left, &c.left), (1, &doc.right, &c.right)];
-            for (i, lines, range) in sides {
-                if c.base.is_empty() || range.is_empty() {
-                    continue;
-                }
-                let marks = emphasis(&doc.base[c.base.clone()], &lines[range.clone()]);
-                emph[i].splice(range.clone(), marks);
-            }
-        }
+        let emph = emph_of(&doc);
         let language = syntax::detect(&path, &[&doc.left, &doc.right, &doc.base]);
         let mut app = App {
             indent: detect_indent(&doc.left),
@@ -243,6 +280,8 @@ impl App {
             diff: false,
             editable: true,
             in_dir: false,
+            autosave: false,
+            diffed: 0,
         };
         if let Some(first) = app.doc.chunks.iter().position(|c| !c.resolved()) {
             app.goto_chunk(first);
@@ -348,10 +387,22 @@ impl App {
         self.message = None;
         self.free_scroll = false;
         self.dispatch(key);
+        if self.diff && self.doc.rev != self.diffed && !self.doc.in_change() {
+            self.rediff();
+        }
         if !self.free_scroll {
             self.follow_cursor();
         }
         self.follow_hscroll();
+    }
+
+    /// Compares the old file with the new one as it is now, so that the
+    /// differences follow every change.
+    fn rediff(&mut self) {
+        self.doc.rediff();
+        self.emph = emph_of(&self.doc);
+        self.diffed = self.doc.rev;
+        self.clamp_cursor();
     }
 
     fn dispatch(&mut self, key: Key) {
@@ -394,6 +445,12 @@ impl App {
             Parse::Invalid => self.keys.clear(),
             Parse::Done(count, cmd) => {
                 let keys = std::mem::take(&mut self.keys);
+                // The old file of a diff cannot change: typing there edits
+                // the new file next to it.
+                if self.diff && self.pane == LEFT && self.editable && !self.is_visual() && edits(&cmd)
+                {
+                    self.switch_pane(OUT);
+                }
                 self.doc.begin(self.out_cursor());
                 let changed = self.exec(count, cmd);
                 if self.mode == Mode::Insert {
@@ -819,6 +876,12 @@ impl App {
                 self.act(act, count);
             }
             InsertBefore | Append | InsertBol | AppendEol | OpenAbove | Replace(_) | Repeat => {}
+            AcceptLeft if self.diff => {
+                let (s, e) = (self.anchor.min(self.cur), self.anchor.max(self.cur));
+                self.mode = Mode::Normal;
+                self.cur = s;
+                self.take_old_lines(s.line, e.line);
+            }
             _ => {
                 self.mode = Mode::Normal;
                 self.act(act, count);
@@ -1186,6 +1249,51 @@ impl App {
         }
     }
 
+    /// `L` on a selection in a diff: takes the old version of the selected
+    /// rows of each difference, and keeps the new version of the others.
+    /// Rows are as on screen, where a difference's old and new lines are
+    /// side by side from its first row on.
+    fn take_old_lines(&mut self, first: usize, last: usize) {
+        if !self.editable {
+            return self.err("The new file is not in the working tree and cannot be changed");
+        }
+        let pane = self.pane;
+        let hit: Vec<usize> = (0..self.doc.chunks.len())
+            .filter(|&i| {
+                let r = self.doc.chunks[i].range(pane);
+                if r.is_empty() {
+                    (first..=last).contains(&r.start)
+                } else {
+                    r.start <= last && first < r.end
+                }
+            })
+            .collect();
+        if hit.is_empty() {
+            return self.err("No difference in the selection");
+        }
+        let mut taken = 0;
+        for &i in hit.iter().rev() {
+            let c = self.doc.chunks[i].clone();
+            let (old, new) = (c.left.clone(), c.out.clone());
+            let r = c.range(pane).clone();
+            let (from, to) = if r.is_empty() {
+                (0, old.len().max(new.len()))
+            } else {
+                (first.max(r.start) - r.start, (last + 1).min(r.end) - r.start)
+            };
+            let at = |range: &Range<usize>, row: usize| range.start + row.min(range.len());
+            let mut lines = self.doc.lines[new.start..at(&new, from)].to_vec();
+            lines.extend_from_slice(&self.doc.left[at(&old, from)..at(&old, to)]);
+            lines.extend_from_slice(&self.doc.lines[at(&new, to)..new.end]);
+            taken += at(&old, to) - at(&old, from);
+            self.doc.splice(new.start, new.end, lines);
+        }
+        self.msg(match taken {
+            0 => "Removed the selected new lines".to_string(),
+            n => format!("Took {} of the old version", plural(n, "line")),
+        });
+    }
+
     fn ignore_both(&mut self) {
         if self.diff {
             return self.err("In a diff only L applies: it takes the old version");
@@ -1293,8 +1401,7 @@ impl App {
     }
 
     fn diff_leader_key(&mut self, key: Key) {
-        let edits = matches!(key, Key::Char('L' | 'u'));
-        if edits && !self.editable {
+        if key == Key::Char('L') && !self.editable {
             return self.err("The new file is not in the working tree and cannot be changed");
         }
         self.doc.begin(self.out_cursor());
@@ -1303,14 +1410,6 @@ impl App {
                 self.doc.accept_file(Side::Left);
                 self.msg("The new file is now the old one (u to undo)");
             }
-            Key::Char('u') => match self.active_chunk() {
-                Some(i) => {
-                    self.doc.reset(i);
-                    self.stay_on(i);
-                    self.msg("Restored the new version");
-                }
-                None => self.err("No difference under the cursor"),
-            },
             Key::Char('w') => {
                 self.word_hl = !self.word_hl;
                 self.msg(if self.word_hl {
@@ -1437,6 +1536,9 @@ impl App {
             "" => {}
             "w" | "w!" | "write" => {
                 self.write();
+            }
+            "q" | "quit" | "qa" if self.diff && self.doc.modified && self.autosave => {
+                self.write_quit(false)
             }
             "q" | "quit" | "qa" if self.diff && self.doc.modified => {
                 self.err("No write since last change (:q! discards it, :wq writes)")

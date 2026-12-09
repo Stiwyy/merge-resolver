@@ -848,3 +848,113 @@ fn a_diff_of_a_file_outside_the_working_tree_cannot_be_changed() {
     feed(&mut a, ":wq<cr>");
     assert_eq!(a.quit, Some(0));
 }
+
+fn diff_of(old: &[&str], new: &[&str]) -> App {
+    App::new_diff(lines(old), lines(new), "file.txt", "file.txt".into(), true)
+}
+
+#[test]
+fn a_difference_typed_back_to_the_old_text_disappears() {
+    let mut a = diff(true);
+    feed(&mut a, "rb");
+    assert_eq!(out(&a), "a b c d e");
+    assert_eq!(a.progress(), "1 difference");
+    feed(&mut a, "u");
+    assert_eq!(a.progress(), "2 differences");
+}
+
+#[test]
+fn an_edit_outside_the_differences_becomes_one() {
+    let old = ["a", "b", "c", "d", "e", "f", "g"];
+    let mut a = diff_of(&old, &["a", "B", "c", "d", "e", "f", "g"]);
+    assert_eq!(a.progress(), "1 difference");
+    feed(&mut a, "6GrF");
+    assert_eq!(a.progress(), "2 differences");
+    feed(&mut a, "n");
+    assert_eq!(a.cur.line, 1);
+    feed(&mut a, "n");
+    assert_eq!(a.cur.line, 5);
+    feed(&mut a, "L");
+    assert_eq!(a.progress(), "1 difference");
+}
+
+#[test]
+fn the_differences_are_taken_once_typing_ends() {
+    let mut a = diff(true);
+    feed(&mut a, "cwb");
+    assert_eq!(a.progress(), "2 differences");
+    feed(&mut a, "<esc>");
+    assert_eq!(a.progress(), "1 difference");
+}
+
+#[test]
+fn l_on_a_selection_takes_only_the_selected_old_lines() {
+    let old = ["a", "b1", "b2", "c"];
+    let new = ["a", "X1", "X2", "c"];
+    let mut a = diff_of(&old, &new);
+    feed(&mut a, "jVL");
+    assert_eq!(out(&a), "a X1 b2 c");
+    assert_eq!(a.mode, Mode::Normal);
+    // From the old pane, by the rows on screen.
+    let mut a = diff_of(&old, &new);
+    feed(&mut a, "<c-h>VL");
+    assert_eq!(out(&a), "a b1 X2 c");
+}
+
+#[test]
+fn l_on_selected_added_lines_removes_just_those() {
+    let mut a = diff_of(&["a", "c"], &["a", "b1", "b2", "b3", "c"]);
+    // The diff opens on the first added line.
+    feed(&mut a, "VjL");
+    assert_eq!(out(&a), "a b3 c");
+    // A deletion with no new lines is taken whole once selected.
+    let mut a = diff_of(&["a", "x", "y", "c"], &["a", "c"]);
+    feed(&mut a, "VL");
+    assert_eq!(out(&a), "a x y c");
+}
+
+#[test]
+fn l_on_a_selection_spanning_two_differences_takes_both() {
+    let old = ["a", "b", "c", "d", "e"];
+    let mut a = diff_of(&old, &["a", "B", "c", "D", "e"]);
+    feed(&mut a, "ggVGL");
+    assert_eq!(out(&a), "a b c d e");
+    assert_eq!(a.progress(), "No differences left");
+    feed(&mut a, "u");
+    assert_eq!(out(&a), "a B c D e");
+}
+
+#[test]
+fn editing_in_the_old_pane_edits_the_new_file() {
+    let mut a = diff(true);
+    feed(&mut a, "<c-h>");
+    assert_eq!(a.pane, LEFT);
+    feed(&mut a, "x");
+    assert_eq!(a.pane, OUT);
+    assert_eq!(out(&a), "a  c d e");
+    assert_eq!(a.doc.left, ["a", "b", "c", "d"]);
+    // Yanking stays where it is.
+    feed(&mut a, "<c-h>yy");
+    assert_eq!(a.pane, LEFT);
+}
+
+#[test]
+fn autosave_writes_a_changed_diff_on_q() {
+    let path = std::env::temp_dir().join(format!(
+        "merge-resolver-autosave-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut a = App::new_diff(
+        lines(&["a", "b"]),
+        lines(&["a", "B"]),
+        "file.txt",
+        path.clone(),
+        true,
+    );
+    a.autosave = true;
+    feed(&mut a, "Lq");
+    assert_eq!(a.quit, Some(0));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\n");
+    let _ = std::fs::remove_file(path);
+}

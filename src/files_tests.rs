@@ -73,7 +73,7 @@ fn sample(name: &str) -> (Dirs, DirDiff) {
     put(&d.old, "gone.txt", "g\n");
     put(&d.old, "same.txt", "s\n");
     d.linked("same.txt", "s\n");
-    let dd = DirDiff::open(&d.old, &d.new).unwrap();
+    let dd = DirDiff::open(&d.old, &d.new, false).unwrap();
     (d, dd)
 }
 
@@ -127,7 +127,7 @@ fn directories_without_differences_are_an_error() {
     let d = Dirs::new("none");
     put(&d.old, "a", "same\n");
     d.linked("a", "same\n");
-    assert!(DirDiff::open(&d.old, &d.new).is_err());
+    assert!(DirDiff::open(&d.old, &d.new, false).is_err());
 }
 
 #[test]
@@ -234,4 +234,16 @@ fn the_tree_is_drawn_left_of_the_panes() {
     assert!(row(2).starts_with("   app.rs [+]"), "{:?}", row(2));
     assert!(row(3).starts_with(" README "), "{:?}", row(3));
     assert!(row(0).contains("│ Old  src/app.rs"), "{:?}", row(0));
+}
+
+#[test]
+fn autosave_writes_a_file_when_another_is_shown_and_on_quitting() {
+    let (d, _) = sample("autosave");
+    let mut dd = DirDiff::open(&d.old, &d.new, true).unwrap();
+    feed(&mut dd, "L]f");
+    assert_eq!(d.work("src/app.rs"), "a\nb\n");
+    assert!(!dd.modified(0));
+    feed(&mut dd, "Lq");
+    assert_eq!(dd.quit, Some(0));
+    assert_eq!(d.work("README"), "x\n");
 }

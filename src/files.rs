@@ -179,19 +179,21 @@ pub struct DirDiff {
     pub tree_top: usize,
     /// Exit code once the tool should quit.
     pub quit: Option<i32>,
+    /// Write a changed file when another one is shown and before quitting.
+    autosave: bool,
 }
 
 impl DirDiff {
-    pub fn open(old: &Path, new: &Path) -> Result<DirDiff, String> {
+    pub fn open(old: &Path, new: &Path, autosave: bool) -> Result<DirDiff, String> {
         let entries = changed_files(old, new)?;
         if entries.is_empty() {
             return Err("the directories have no differences".into());
         }
-        Ok(DirDiff::with(old, new, entries))
+        Ok(DirDiff::with(old, new, entries, autosave))
     }
 
-    /// The comparison of `entries` (in tree order) between two directories.
-    pub fn with(old: &Path, new: &Path, entries: Vec<Entry>) -> DirDiff {
+    /// The comparison of `entries` between two directories.
+    pub fn with(old: &Path, new: &Path, entries: Vec<Entry>, autosave: bool) -> DirDiff {
         let (entries, rows) = tree(entries);
         let mut dd = DirDiff {
             old: old.to_path_buf(),
@@ -203,6 +205,7 @@ impl DirDiff {
             tree_focus: false,
             tree_top: 0,
             quit: None,
+            autosave,
         };
         dd.select(0);
         dd
@@ -238,10 +241,19 @@ impl DirDiff {
             app
         });
         app.in_dir = true;
+        app.autosave = self.autosave;
         app
     }
 
+    /// Shows another file. With autosave the one on screen is written
+    /// first, and stays on screen if that fails.
     pub fn select(&mut self, idx: usize) {
+        if self.autosave && idx != self.current && self.modified(self.current) {
+            let app = self.app_mut();
+            if !app.write() {
+                return;
+            }
+        }
         if self.apps[idx].is_none() {
             self.apps[idx] = Some(self.load(idx));
         }
@@ -316,7 +328,7 @@ impl DirDiff {
                 self.tree_focus = false
             }
             Key::Char('q') => {
-                if self.app().doc.modified {
+                if self.app().doc.modified && !self.autosave {
                     self.app_mut()
                         .err("No write since last change (:q! discards it, :wq writes)");
                 } else {
@@ -334,6 +346,9 @@ impl DirDiff {
     /// Quits unless files other than the one on screen have unsaved
     /// changes and the quit is not `forced`.
     fn request_quit(&mut self, code: i32, forced: bool) {
+        if self.autosave && !forced && code == 0 {
+            return self.write_all(true);
+        }
         let unsaved: Vec<String> = (0..self.entries.len())
             .filter(|&i| i != self.current && self.modified(i))
             .map(|i| self.entries[i].path.display().to_string())
